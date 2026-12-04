@@ -1,0 +1,165 @@
+/** View 2: Watchlist & Daily Lightweight Radar (Zero LLM). */
+import { RiskApi } from '../api.js';
+import { assetLabel, esc, horizonLabel, ratingBadge } from '../utils.js';
+
+export async function renderRadarView(container, { onNavigateDeepDive = null, onRefreshBadge = null } = {}) {
+  const data = await RiskApi.getWatchlist();
+  const items = data.items || [];
+
+  container.innerHTML = `
+    <div class="card">
+      <div class="card-header">
+        <div>
+          <h3>📡 观察池管理与轻量雷达（第1部门纯 Python · 0 Token）</h3>
+          <p class="muted">平时按交易日收盘后仅跑确定性硬指标，仅当异动亮灯或准备下单时升级 5 部门深检。</p>
+        </div>
+        <div class="actions">
+          <button id="btn-run-radar" class="btn btn-primary">⚡ 立即运行轻量雷达</button>
+          <button id="btn-run-all-deep" class="btn btn-secondary">🔍 全池深度体检</button>
+        </div>
+      </div>
+
+      <form id="add-watch-form" class="inline-form" style="margin-bottom:14px;">
+        <input id="w-symbol" class="input" placeholder="代码如 NVDA / GLD" style="width:150px;" required />
+        <select id="w-asset" class="select">
+          <option value="STOCK">美股个股 (STOCK)</option>
+          <option value="ETF">美股ETF (ETF)</option>
+          <option value="PM_ETF">贵金属ETF (PM_ETF)</option>
+        </select>
+        <select id="w-horizon" class="select">
+          <option value="ALLOCATION">[配置] 中长线默认</option>
+          <option value="SWING">[波段] 短周期标签</option>
+        </select>
+        <input id="w-name" class="input" placeholder="备注名称（可选）" style="width:180px;" />
+        <button type="submit" class="btn btn-secondary">+ 加入观察池</button>
+      </form>
+      <p id="radar-status-msg" class="muted"></p>
+    </div>
+
+    <div class="card" style="overflow-x:auto;">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>标的</th>
+            <th>类别</th>
+            <th>周期标签</th>
+            <th>雷达状态</th>
+            <th>数据新鲜度</th>
+            <th>20D波动率 / MDD / 95%VaR</th>
+            <th>折溢价</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="radar-tbody"></tbody>
+      </table>
+    </div>
+  `;
+
+  const msgEl = container.querySelector('#radar-status-msg');
+  const tbody = container.querySelector('#radar-tbody');
+
+  if (items.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="8" class="muted">观察池为空，请先添加标的。</td></tr>';
+  } else {
+    tbody.innerHTML = items
+      .map((item) => {
+        const s = item.last_radar_summary || {};
+        const metricsStr = s.vol20 !== undefined ? `${esc(s.vol20 ?? '--')}% / ${esc(s.mdd ?? '--')}% / ${esc(s.var95 ?? '--')}%` : '--';
+        const premStr = s.prem !== undefined && s.prem !== null ? `${esc(s.prem)}%` : '--';
+        const staleBadge = !item.last_radar_at
+          ? '<span class="badge badge-tag">⚪ 待首次巡检</span>'
+          : item.is_data_stale
+            ? `<span class="badge badge-red">数据过期 (${esc(item.last_data_date || '无')})</span>`
+            : `<span class="badge badge-green">最新 (${esc(item.last_data_date || '--')})</span>`;
+        const triggerCountHint = (s.red_count || s.yellow_count)
+          ? `<div class="muted" style="font-size:0.74rem;margin-top:3px;">红线 ${esc(s.red_count || 0)} · 警戒 ${esc(s.yellow_count || 0)}</div>`
+          : '';
+        const nextTag = item.horizon_tag === 'ALLOCATION' ? 'SWING' : 'ALLOCATION';
+
+        return `
+          <tr>
+            <td><strong>${esc(item.symbol)}</strong><div class="muted">${esc(item.display_name)}</div></td>
+            <td>${esc(assetLabel(item.asset_class))}</td>
+            <td>
+              <button class="btn btn-ghost btn-sm" data-toggle-tag="${esc(item.symbol)}" data-next="${nextTag}" title="点击切换[配置]/[波段]">
+                ${esc(horizonLabel(item.horizon_tag))} ⇄
+              </button>
+            </td>
+            <td>${ratingBadge(item.last_radar_status)}${triggerCountHint}</td>
+            <td>${staleBadge}</td>
+            <td class="mono">${metricsStr}</td>
+            <td class="mono">${premStr}</td>
+            <td>
+              <div class="actions">
+                <button class="btn btn-primary btn-sm" data-deep="${esc(item.symbol)}" data-ac="${esc(item.asset_class)}" data-hz="${esc(item.horizon_tag)}">深检</button>
+                <button class="btn btn-ghost btn-sm" data-del="${esc(item.symbol)}">移除</button>
+              </div>
+            </td>
+          </tr>`;
+      })
+      .join('');
+  }
+
+  container.querySelector('#add-watch-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const symbol = container.querySelector('#w-symbol').value.trim().toUpperCase();
+    const asset_class = container.querySelector('#w-asset').value;
+    const horizon_tag = container.querySelector('#w-horizon').value;
+    const display_name = container.querySelector('#w-name').value.trim();
+    try {
+      await RiskApi.addWatchlist({ symbol, asset_class, horizon_tag, display_name });
+      await renderRadarView(container, { onNavigateDeepDive, onRefreshBadge });
+    } catch (err) {
+      msgEl.textContent = `添加失败: ${err.message}`;
+    }
+  });
+
+  container.querySelector('#btn-run-radar').addEventListener('click', async () => {
+    msgEl.textContent = '正在执行第1部门确定性雷达扫描...';
+    try {
+      const res = await RiskApi.runRadar({});
+      msgEl.textContent = `雷达完成，已扫描 ${res.count} 个标的。`;
+      await renderRadarView(container, { onNavigateDeepDive, onRefreshBadge });
+    } catch (err) {
+      msgEl.textContent = `雷达失败: ${err.message}`;
+    }
+  });
+
+  container.querySelector('#btn-run-all-deep').addEventListener('click', async () => {
+    msgEl.textContent = '正在排队全池 5 部门深度体检...';
+    try {
+      const res = await RiskApi.runAllDeepDive();
+      msgEl.textContent = `已入队 ${res.queued} 个深度体检任务，请展开右下角日志或稍后查看待审总控台。`;
+      if (onRefreshBadge) await onRefreshBadge();
+    } catch (err) {
+      msgEl.textContent = `全池深检启动失败: ${err.message}`;
+    }
+  });
+
+  tbody.querySelectorAll('[data-toggle-tag]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      await RiskApi.updateWatchlist(btn.dataset.toggleTag, { horizon_tag: btn.dataset.next });
+      await renderRadarView(container, { onNavigateDeepDive, onRefreshBadge });
+    });
+  });
+
+  tbody.querySelectorAll('[data-del]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      await RiskApi.deleteWatchlist(btn.dataset.del);
+      await renderRadarView(container, { onNavigateDeepDive, onRefreshBadge });
+    });
+  });
+
+  tbody.querySelectorAll('[data-deep]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (onNavigateDeepDive) {
+        onNavigateDeepDive({
+          symbol: btn.dataset.deep,
+          asset_class: btn.dataset.ac,
+          horizon_tag: btn.dataset.hz,
+          autoStart: true,
+        });
+      }
+    });
+  });
+}

@@ -1,0 +1,68 @@
+/** API client for Solo AI Risk Desk (/api/v1/risk). */
+
+const BASE = '/api/v1/risk';
+
+export async function apiFetch(path, options = {}) {
+  const resp = await fetch(`${BASE}${path}`, {
+    credentials: 'same-origin',
+    ...options,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(options.headers || {}),
+    },
+  });
+
+  if (resp.status === 401) {
+    window.dispatchEvent(new CustomEvent('risk-auth-required'));
+    throw new Error('需要登录总控台');
+  }
+  if (!resp.ok) {
+    let msg = `请求失败 (${resp.status})`;
+    try {
+      const err = await resp.json();
+      if (err.detail) msg = err.detail;
+    } catch (_) {
+      // ignore json parse failure
+    }
+    throw new Error(msg);
+  }
+  return resp.json();
+}
+
+export const RiskApi = {
+  authStatus: () => apiFetch('/auth/status'),
+  login: (password) => apiFetch('/auth/login', { method: 'POST', body: JSON.stringify({ password }) }),
+  logout: () => apiFetch('/auth/logout', { method: 'POST' }),
+
+  getWatchlist: () => apiFetch('/watchlist'),
+  addWatchlist: (data) => apiFetch('/watchlist', { method: 'POST', body: JSON.stringify(data) }),
+  updateWatchlist: (symbol, data) => apiFetch(`/watchlist/${encodeURIComponent(symbol)}`, { method: 'PATCH', body: JSON.stringify(data) }),
+  deleteWatchlist: (symbol) => apiFetch(`/watchlist/${encodeURIComponent(symbol)}`, { method: 'DELETE' }),
+
+  runRadar: (payload = {}) => apiFetch('/radar/run', { method: 'POST', body: JSON.stringify(payload) }),
+  runDeepDive: (payload) => apiFetch('/deep-dive/run', { method: 'POST', body: JSON.stringify(payload) }),
+  runAllDeepDive: () => apiFetch('/watchlist/deep-dive-all', { method: 'POST' }),
+
+  getRuns: (limit = 20) => apiFetch(`/runs?limit=${limit}`),
+  getRun: (runId) => apiFetch(`/runs/${encodeURIComponent(runId)}`),
+
+  getPendingCards: () => apiFetch('/cards/pending'),
+  getCard: (cardId) => apiFetch(`/cards/${encodeURIComponent(cardId)}`),
+  submitDecision: (cardId, decision, notes) =>
+    apiFetch(`/cards/${encodeURIComponent(cardId)}/decision`, {
+      method: 'POST',
+      body: JSON.stringify({ decision, notes }),
+    }),
+
+  getArchive: () => apiFetch('/archive'),
+  runBacktest: (payload = {}) => apiFetch('/backtest/run', { method: 'POST', body: JSON.stringify(payload) }),
+  getLatestBacktest: () => apiFetch('/backtest/latest'),
+  applyCalibration: (id) => apiFetch(`/backtest/${id}/apply`, { method: 'POST' }),
+
+  getRules: () => apiFetch('/rules'),
+  updateRules: (payload) => apiFetch('/rules', { method: 'PUT', body: JSON.stringify(payload) }),
+
+  getSystemStatus: () => apiFetch('/system/status'),
+  triggerBackup: () => apiFetch('/system/backup', { method: 'POST' }),
+  reseedSamples: () => apiFetch('/system/seed', { method: 'POST' }),
+};

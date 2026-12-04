@@ -1,0 +1,16 @@
+# Lean dependencies for Solo AI Risk Desk NAS deployment (no torch/tensorflow/streamlit/celery/redis)
+fastapi>=0.115.0,<1.0.0
+uvicorn[standard]>=0.30.0,<1.0.0
+pydantic>=2.7.0,<3.0.0
+pydantic-settings>=2.3.0,<3.0.0
+SQLAlchemy>=2.0.30,<3.0.0
+APScheduler>=3.10.4,<4.0.0
+numpy>=1.26.0,<3.0.0
+pandas>=2.2.0,<4.0.0
+scipy>=1.13.0,<2.0.0
+statsmodels>=0.14.2,<1.0.0
+exchange-calendars>=4.5.0,<5.0.0
+httpx>=0.27.0,<1.0.0
+google-generativeai>=0.8.0,<1.0.0
+python-dotenv>=1.0.1,<2.0.0
+python-multipart>=0.0.9,<1.0.0

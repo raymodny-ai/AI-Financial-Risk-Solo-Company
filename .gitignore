@@ -1,0 +1,108 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+pip-wheel-metadata/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# Virtual Environment
+venv/
+ENV/
+env/
+.venv
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Database
+*.db
+*.sqlite
+*.sqlite3
+gold_news.db
+
+# Logs
+*.log
+logs/
+
+# Environment variables
+.env
+.env.local
+
+# ML Models
+models/*.pkl
+models/*.h5
+models/*.joblib
+*.pkl
+*.h5
+*.joblib
+
+# Jupyter Notebook
+.ipynb_checkpoints
+
+# pytest
+.pytest_cache/
+.coverage
+htmlcov/
+
+# mypy
+.mypy_cache/
+.dmypy.json
+dmypy.json
+
+# Pyre
+.pyre/
+
+# Data files
+data/*.csv
+data/*.json
+data/*.xlsx
+
+# Temporary files
+temp/
+tmp/
+*.tmp
+
+# OS files
+Thumbs.db
+.DS_Store
+
+# API keys & local agent/sync files (safety)
+*_key.txt
+*_secret.txt
+credentials.json
+sync_to_github.py
+*.db-wal
+*.db-shm
+data/
+nas_data/
+.superpowers/
+.benchmarks/
+.agents/
+.Cursor/
+.spec-workflow/
+frontend/node_modules/
+frontend/dist/
+

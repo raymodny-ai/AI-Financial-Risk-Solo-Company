@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.ico" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+    <title>1人AI风控工作台 · Solo AI Risk Desk</title>
+  </head>
+  <body>
+    <div id="app" class="dashboard-layout">
+      <aside class="sidebar">
+        <div class="sidebar-header">
+          <div class="brand-badge">SOLO RISK DESK</div>
+          <h2>🛡️ 1人AI风控台</h2>
+          <p class="brand-sub">美股 · ETF · 贵金属ETF</p>
+        </div>
+        <nav class="sidebar-nav">
+          <button class="nav-item active" data-page="inbox">
+            <span>🎯</span>
+            <span>待审总控台</span>
+            <span id="badge-pending" class="nav-badge hidden">0</span>
+          </button>
+          <button class="nav-item" data-page="radar">
+            <span>📡</span>
+            <span>观察池与雷达</span>
+          </button>
+          <button class="nav-item" data-page="deep-dive">
+            <span>🧪</span>
+            <span>点名深检</span>
+          </button>
+          <button class="nav-item" data-page="archive">
+            <span>📜</span>
+            <span>档案与周度复盘</span>
+          </button>
+          <button class="nav-item" data-page="settings">
+            <span>⚙️</span>
+            <span>红线与系统配置</span>
+          </button>
+        </nav>
+        <div class="sidebar-footer">
+          <div id="llm-mode-pill" class="status-pill">检查运行状态...</div>
+        </div>
+      </aside>
+
+      <main class="main-content">
+        <header class="topbar">
+          <div class="title-area">
+            <h1 id="page-title">待审总控台</h1>
+            <p id="page-subtitle">1名人类总控 + 5大虚拟AI部门 · 入场前风险体检与终审签发</p>
+          </div>
+          <div class="actions">
+            <button class="btn btn-secondary" id="btn-quick-radar">⚡ 轻量雷达</button>
+            <button class="btn btn-primary" id="btn-refresh">🔄 刷新视图</button>
+            <button class="btn btn-ghost hidden" id="btn-logout">退出登录</button>
+          </div>
+        </header>
+
+        <div id="content-area" class="content-area">
+          <div class="loading-state">
+            <div class="spinner"></div>
+            <p>正在连接风控引擎...</p>
+          </div>
+        </div>
+      </main>
+    </div>
+
+    <!-- Real Workflow Timeline Terminal -->
+    <div id="workflow-terminal" class="terminal-window minimized">
+      <div class="terminal-header">
+        <span>⚙️ 5部门流水线实时日志</span>
+        <button id="toggle-terminal" class="btn-icon" title="展开/收起">▲</button>
+      </div>
+      <div class="terminal-body" id="terminal-logs">
+        <div class="log-line system">[SYSTEM] 状态图工作流中枢已就绪。</div>
+      </div>
+    </div>
+
+    <!-- Provenance Drawer / Modal -->
+    <div id="provenance-modal" class="modal-backdrop hidden">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h3 id="prov-modal-title">溯源锚点详情</h3>
+          <button id="prov-modal-close" class="btn-icon">✕</button>
+        </div>
+        <div id="prov-modal-body" class="modal-body"></div>
+      </div>
+    </div>
+
+    <!-- Single-User NAS Login Overlay -->
+    <div id="login-modal" class="modal-backdrop hidden">
+      <div class="modal-card login-card">
+        <h3>🔐 1人AI风控工作台登录</h3>
+        <p class="muted">当前部署已启用单人访问密码保护（DESK_PASSWORD）</p>
+        <form id="login-form" class="stack-form">
+          <input id="login-password" type="password" class="input" placeholder="输入总控台密码" required />
+          <p id="login-error" class="error-text hidden"></p>
+          <button type="submit" class="btn btn-primary">解锁进入工作台</button>
+        </form>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

@@ -1,0 +1,21 @@
+services:
+  solo-risk-desk:
+    build:
+      context: .
+      dockerfile: Dockerfile.nas
+    container_name: solo-ai-risk-desk
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - TZ=America/New_York
+      - DATABASE_URL=sqlite:////data/risk_desk.db
+      - USER_FEEDS_DIR=/data/user_feeds
+      - BACKUPS_DIR=/data/backups
+      - LOGS_DIR=/data/logs
+    volumes:
+      # Replace ./nas_data with your NAS shared volume path, e.g. /volume1/docker/risk_desk
+      - ./nas_data:/data

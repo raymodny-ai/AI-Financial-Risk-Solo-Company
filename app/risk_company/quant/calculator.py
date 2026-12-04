@@ -1,0 +1,427 @@
+"""Department 1 deterministic quantitative risk metrics calculator (zero LLM usage)."""
+import math
+from datetime import date
+from typing import Dict, Optional
+
+import numpy as np
+import pandas as pd
+
+from app.risk_company.data_providers.provider import (
+    UserFeedDataProvider,
+    count_xnys_sessions_between,
+)
+from app.risk_company.data_providers.schemas import (
+    AssetClass,
+    HorizonTag,
+    MarketDataBundle,
+)
+from app.risk_company.quant.schemas import MetricStatus, QuantMetric, QuantSnapshot
+
+
+def _clean_float(val: Optional[float], digits: int = 3) -> Optional[float]:
+    if val is None or not math.isfinite(float(val)):
+        return None
+    return round(float(val), digits)
+
+
+def _positive_series(series: pd.Series) -> pd.Series:
+    s = pd.to_numeric(series, errors="coerce")
+    return s.where(s > 0.0, np.nan)
+
+
+def _finite_returns(series: pd.Series) -> pd.Series:
+    r = _positive_series(series).pct_change()
+    return r.replace([np.inf, -np.inf], np.nan)
+
+
+def _ann_vol(rets: pd.Series, window: int) -> tuple[Optional[float], MetricStatus]:
+    clean = rets.replace([np.inf, -np.inf], np.nan).dropna()
+    if len(clean) < 5:
+        return None, MetricStatus.SHORT_HISTORY
+    if len(clean) < window:
+        val = _clean_float(float(clean.std(ddof=1) * np.sqrt(252) * 100.0))
+        return val, MetricStatus.SHORT_HISTORY
+    val = _clean_float(float(clean.iloc[-window:].std(ddof=1) * np.sqrt(252) * 100.0))
+    return val, MetricStatus.OK if val is not None else MetricStatus.UNAVAILABLE_DEGRADED
+
+
+def _drawdown_stats(prices: pd.Series) -> tuple[Optional[float], Optional[float], Optional[int]]:
+    clean = _positive_series(prices).dropna().astype(float)
+    if len(clean) < 2:
+        return None, None, None
+    running_max = clean.cummax()
+    dd = (running_max - clean) / running_max * 100.0
+    mdd = _clean_float(float(dd.max()))
+    cur_dd = _clean_float(float(dd.iloc[-1]))
+
+    underwater = clean < running_max
+    max_streak = 0
+    cur_streak = 0
+    for flag in underwater:
+        if flag:
+            cur_streak += 1
+            if cur_streak > max_streak:
+                max_streak = cur_streak
+        else:
+            cur_streak = 0
+    return mdd, cur_dd, int(max_streak)
+
+
+def _var_es(rets: pd.Series, alpha_pct: float) -> tuple[Optional[float], Optional[float]]:
+    clean = rets.replace([np.inf, -np.inf], np.nan).dropna().to_numpy(dtype=float)
+    if len(clean) < 10:
+        return None, None
+    q = float(np.percentile(clean, 100.0 - alpha_pct))
+    var_val = max(0.0, -q * 100.0)
+    tail = clean[clean <= q]
+    es_val = max(0.0, -float(tail.mean()) * 100.0) if len(tail) > 0 else var_val
+    return _clean_float(var_val), _clean_float(es_val)
+
+
+def _corwin_schultz_spread_series(bars: pd.DataFrame) -> pd.Series:
+    """Estimate daily effective bid-ask spread (%) series from daily high/low prices."""
+    if not {"high", "low"}.issubset(bars.columns) or len(bars) < 5:
+        return pd.Series(dtype=float)
+    h = _positive_series(bars["high"]).to_numpy(dtype=float)
+    l = _positive_series(bars["low"]).to_numpy(dtype=float)
+    valid = np.isfinite(h) & np.isfinite(l) & (h >= l)
+    denom = 3.0 - 2.0 * np.sqrt(2.0)
+    vals = []
+    for i in range(1, len(h)):
+        if not (valid[i] and valid[i - 1]):
+            continue
+        b = (np.log(h[i] / l[i]) ** 2) + (np.log(h[i - 1] / l[i - 1]) ** 2)
+        h2 = max(h[i], h[i - 1])
+        l2 = min(l[i], l[i - 1])
+        g = np.log(h2 / l2) ** 2
+        alpha = (np.sqrt(2.0 * b) - np.sqrt(b)) / denom - np.sqrt(g / denom)
+        s = 2.0 * (np.exp(alpha) - 1.0) / (1.0 + np.exp(alpha))
+        if np.isfinite(s):
+            vals.append(max(0.0, s * 100.0))
+    return pd.Series(vals, dtype=float)
+
+
+def _ols_factors(
+    asset_df: pd.DataFrame,
+    factors_df: Optional[pd.DataFrame],
+    spy_df: Optional[pd.DataFrame],
+) -> Dict[str, QuantMetric]:
+    """Run FF3 OLS regression with finite-value sanitization and proxy/single-factor fallback."""
+    metrics: Dict[str, QuantMetric] = {}
+    adf = asset_df[["date", "ret"]].replace([np.inf, -np.inf], np.nan).dropna().copy()
+    if len(adf) < 20:
+        for mid, lbl in [
+            ("Q-STK-BETA-M", "市场因子 β"),
+            ("Q-STK-BETA-S", "规模因子 β (SMB)"),
+            ("Q-STK-BETA-V", "价值因子 β (HML)"),
+            ("Q-STK-IDIO-VOL", "特质残差年化波动率"),
+        ]:
+            metrics[mid] = QuantMetric(metric_id=mid, label=lbl, value=None, status=MetricStatus.SHORT_HISTORY)
+        return metrics
+
+    if factors_df is not None and not factors_df.empty and "mkt_rf" in factors_df.columns:
+        clean_f = factors_df.replace([np.inf, -np.inf], np.nan).dropna()
+        merged = adf.merge(clean_f, on="date", how="inner").replace([np.inf, -np.inf], np.nan).dropna()
+        if len(merged) >= 20:
+            rf = merged["rf"].to_numpy(dtype=float) if "rf" in merged.columns else 0.0
+            y = merged["ret"].to_numpy(dtype=float) - rf
+            cols = [c for c in ("mkt_rf", "smb", "hml") if c in merged.columns]
+            X = np.column_stack([np.ones(len(merged))] + [merged[c].to_numpy(dtype=float) for c in cols])
+            if np.all(np.isfinite(X)) and np.all(np.isfinite(y)):
+                coef, _, _, _ = np.linalg.lstsq(X, y, rcond=None)
+                resid = y - X @ coef
+                idio = _clean_float(float(np.std(resid, ddof=1) * np.sqrt(252) * 100.0))
+                b_m = _clean_float(float(coef[1]))
+                b_s = _clean_float(float(coef[cols.index("smb") + 1])) if "smb" in cols else None
+                b_v = _clean_float(float(coef[cols.index("hml") + 1])) if "hml" in cols else None
+
+                metrics["Q-STK-BETA-M"] = QuantMetric(metric_id="Q-STK-BETA-M", label="市场因子 β", value=b_m, status=MetricStatus.OK if b_m is not None else MetricStatus.UNAVAILABLE_DEGRADED)
+                metrics["Q-STK-BETA-S"] = QuantMetric(metric_id="Q-STK-BETA-S", label="规模因子 β (SMB)", value=b_s, status=MetricStatus.OK if b_s is not None else MetricStatus.UNAVAILABLE_DEGRADED)
+                metrics["Q-STK-BETA-V"] = QuantMetric(metric_id="Q-STK-BETA-V", label="价值因子 β (HML)", value=b_v, status=MetricStatus.OK if b_v is not None else MetricStatus.UNAVAILABLE_DEGRADED)
+                metrics["Q-STK-IDIO-VOL"] = QuantMetric(metric_id="Q-STK-IDIO-VOL", label="特质残差年化波动率", value=idio, unit="%", status=MetricStatus.OK if idio is not None else MetricStatus.UNAVAILABLE_DEGRADED)
+                return metrics
+
+    if spy_df is not None and not spy_df.empty:
+        s = spy_df[["date", "value"]].copy()
+        s["spy_ret"] = _finite_returns(s["value"])
+        merged = adf.merge(s[["date", "spy_ret"]].dropna(), on="date", how="inner")
+        if len(merged) >= 20:
+            y = merged["ret"].to_numpy(dtype=float)
+            x = merged["spy_ret"].to_numpy(dtype=float)
+            X = np.column_stack([np.ones(len(merged)), x])
+            if np.all(np.isfinite(X)) and np.all(np.isfinite(y)):
+                coef, _, _, _ = np.linalg.lstsq(X, y, rcond=None)
+                resid = y - X @ coef
+                idio = _clean_float(float(np.std(resid, ddof=1) * np.sqrt(252) * 100.0))
+                b_m = _clean_float(float(coef[1]))
+                metrics["Q-STK-BETA-M"] = QuantMetric(metric_id="Q-STK-BETA-M", label="市场因子 β (单因子降级)", value=b_m, status=MetricStatus.OK if b_m is not None else MetricStatus.UNAVAILABLE_DEGRADED)
+                metrics["Q-STK-BETA-S"] = QuantMetric(metric_id="Q-STK-BETA-S", label="规模因子 β (SMB)", value=None, status=MetricStatus.UNAVAILABLE_DEGRADED, note="缺少规模因子序列")
+                metrics["Q-STK-BETA-V"] = QuantMetric(metric_id="Q-STK-BETA-V", label="价值因子 β (HML)", value=None, status=MetricStatus.UNAVAILABLE_DEGRADED, note="缺少价值因子序列")
+                metrics["Q-STK-IDIO-VOL"] = QuantMetric(metric_id="Q-STK-IDIO-VOL", label="特质残差年化波动率", value=idio, unit="%", status=MetricStatus.OK if idio is not None else MetricStatus.UNAVAILABLE_DEGRADED)
+                return metrics
+
+    for mid, lbl in [
+        ("Q-STK-BETA-M", "市场因子 β"),
+        ("Q-STK-BETA-S", "规模因子 β (SMB)"),
+        ("Q-STK-BETA-V", "价值因子 β (HML)"),
+        ("Q-STK-IDIO-VOL", "特质残差年化波动率"),
+    ]:
+        metrics[mid] = QuantMetric(metric_id=mid, label=lbl, value=None, status=MetricStatus.UNAVAILABLE_DEGRADED)
+    return metrics
+
+
+def _corr_and_beta(asset_df: pd.DataFrame, ref_df: Optional[pd.DataFrame], window: int = 60, is_diff: bool = False) -> tuple[Optional[float], Optional[float], Optional[float]]:
+    if asset_df.empty or ref_df is None or ref_df.empty:
+        return None, None, None
+    r = ref_df[["date", "value"]].copy()
+    r["value"] = pd.to_numeric(r["value"], errors="coerce")
+    r["r_chg"] = r["value"].diff() if is_diff else _finite_returns(r["value"])
+    merged = asset_df[["date", "ret"]].replace([np.inf, -np.inf], np.nan).dropna().merge(
+        r[["date", "value", "r_chg"]].replace([np.inf, -np.inf], np.nan).dropna(), on="date", how="inner"
+    )
+    if len(merged) < 15:
+        return None, None, None
+    sub = merged.iloc[-window:] if len(merged) >= window else merged
+    if sub["ret"].std() == 0 or sub["r_chg"].std() == 0:
+        return 0.0, 0.0, _clean_float(float(sub["value"].iloc[-1] - sub["value"].iloc[0]), 4)
+    corr = _clean_float(float(sub["ret"].corr(sub["r_chg"])))
+    cov = float(np.cov(sub["ret"], sub["r_chg"])[0, 1])
+    var_r = float(np.var(sub["r_chg"], ddof=1))
+    beta = _clean_float(cov / var_r) if var_r > 0 else 0.0
+    delta = _clean_float(float(sub["value"].iloc[-1] - sub["value"].iloc[0]), 4)
+    return corr, beta, delta
+
+
+def compute_quant_snapshot(
+    bundle: MarketDataBundle,
+    provider: UserFeedDataProvider,
+    horizon: HorizonTag,
+    watchlist_holdings: Optional[Dict[str, Dict[str, float]]] = None,
+    as_of_date: Optional[date] = None,
+) -> QuantSnapshot:
+    """Compute all deterministic risk metrics for STOCK, ETF, or PM_ETF."""
+    eff_date = as_of_date or bundle.expected_latest_session or date.today()
+    bars = bundle.bars.copy() if bundle.bars is not None else pd.DataFrame()
+    metrics: Dict[str, QuantMetric] = {}
+
+    if not bars.empty and "close" in bars.columns:
+        bars["close"] = _positive_series(bars["close"])
+        bars = bars.dropna(subset=["close"]).reset_index(drop=True)
+
+    if bars.empty:
+        return QuantSnapshot(
+            symbol=bundle.symbol,
+            asset_class=bundle.asset_class,
+            horizon=horizon,
+            as_of_date=eff_date,
+            last_bar_date=bundle.last_bar_date,
+            sample_days=0,
+            is_data_stale=True,
+            metrics=metrics,
+        )
+
+    bars["adj_close"] = _positive_series(bars.get("adj_close", bars["close"])).fillna(bars["close"])
+    bars["volume"] = pd.to_numeric(bars.get("volume", 0.0), errors="coerce").fillna(0.0).clip(lower=0.0)
+    bars["ret"] = _finite_returns(bars["adj_close"])
+    sample_days = len(bars)
+    latest_close = _clean_float(float(bars["close"].iloc[-1]), 4)
+
+    for w, mid, lbl in [
+        (20, "Q-GEN-VOL20", "20日年化波动率"),
+        (60, "Q-GEN-VOL60", "60日年化波动率"),
+        (250, "Q-GEN-VOL250", "250日年化波动率"),
+    ]:
+        v, st = _ann_vol(bars["ret"], w)
+        metrics[mid] = QuantMetric(metric_id=mid, label=lbl, value=v, unit="%", status=st)
+
+    mdd, cur_dd, rec_days = _drawdown_stats(bars["adj_close"])
+    metrics["Q-GEN-MDD"] = QuantMetric(metric_id="Q-GEN-MDD", label="历史最大回撤", value=mdd, unit="%", status=MetricStatus.OK if mdd is not None else MetricStatus.SHORT_HISTORY)
+    metrics["Q-GEN-CURDD"] = QuantMetric(metric_id="Q-GEN-CURDD", label="当前回撤", value=cur_dd, unit="%", status=MetricStatus.OK if cur_dd is not None else MetricStatus.SHORT_HISTORY)
+    metrics["Q-GEN-REC-DAYS"] = QuantMetric(metric_id="Q-GEN-REC-DAYS", label="最长回撤修复交易日", value=float(rec_days) if rec_days is not None else None, unit="日", status=MetricStatus.OK if rec_days is not None else MetricStatus.SHORT_HISTORY)
+
+    var95, es95 = _var_es(bars["ret"], 95.0)
+    var99, es99 = _var_es(bars["ret"], 99.0)
+    metrics["Q-GEN-VAR95"] = QuantMetric(metric_id="Q-GEN-VAR95", label="95% 单日历史 VaR", value=var95, unit="%", status=MetricStatus.OK if var95 is not None else MetricStatus.SHORT_HISTORY)
+    metrics["Q-GEN-ES95"] = QuantMetric(metric_id="Q-GEN-ES95", label="95% 尾部预期亏损 ES", value=es95, unit="%", status=MetricStatus.OK if es95 is not None else MetricStatus.SHORT_HISTORY)
+    metrics["Q-GEN-VAR99"] = QuantMetric(metric_id="Q-GEN-VAR99", label="99% 单日历史 VaR", value=var99, unit="%", status=MetricStatus.OK if var99 is not None else MetricStatus.SHORT_HISTORY)
+    metrics["Q-GEN-ES99"] = QuantMetric(metric_id="Q-GEN-ES99", label="99% 尾部预期亏损 ES", value=es99, unit="%", status=MetricStatus.OK if es99 is not None else MetricStatus.SHORT_HISTORY)
+
+    if sample_days >= 20:
+        win = min(60, sample_days)
+        tail_px = bars["adj_close"].iloc[-win:].dropna()
+        std60 = float(tail_px.std(ddof=1)) if len(tail_px) >= 2 else 0.0
+        z60 = _clean_float((float(tail_px.iloc[-1]) - float(tail_px.mean())) / std60 if std60 > 0 else 0.0)
+        metrics["Q-GEN-Z60"] = QuantMetric(
+            metric_id="Q-GEN-Z60", label="60日均线偏离 Z-Score", value=z60,
+            status=MetricStatus.OK if (sample_days >= 60 and z60 is not None) else MetricStatus.SHORT_HISTORY,
+        )
+    else:
+        metrics["Q-GEN-Z60"] = QuantMetric(metric_id="Q-GEN-Z60", label="60日均线偏离 Z-Score", value=None, status=MetricStatus.SHORT_HISTORY)
+
+    dollar_vol = (bars["close"] * bars["volume"]).replace([np.inf, -np.inf], np.nan).dropna()
+    adv20 = _clean_float(float(dollar_vol.iloc[-min(20, len(dollar_vol)):].mean()), 2) if not dollar_vol.empty else None
+    adv250 = _clean_float(float(dollar_vol.iloc[-min(250, len(dollar_vol)):].mean()), 2) if not dollar_vol.empty else None
+    metrics["Q-GEN-ADV20"] = QuantMetric(metric_id="Q-GEN-ADV20", label="20日日均成交额", value=adv20, unit="USD", status=MetricStatus.OK if adv20 is not None else MetricStatus.UNAVAILABLE_DEGRADED)
+    metrics["Q-GEN-ADV250"] = QuantMetric(
+        metric_id="Q-GEN-ADV250", label="250日日均成交额", value=adv250, unit="USD",
+        status=MetricStatus.OK if (sample_days >= 250 and adv250 is not None) else MetricStatus.SHORT_HISTORY,
+    )
+
+    dv_all = bars["close"] * bars["volume"]
+    valid_dv = (dv_all > 0) & bars["ret"].notna()
+    if valid_dv.sum() >= 5:
+        amihud = _clean_float(float((bars.loc[valid_dv, "ret"].abs() / (dv_all[valid_dv] / 1e6)).iloc[-min(20, int(valid_dv.sum())):].mean()), 6)
+        metrics["Q-GEN-AMIHUD"] = QuantMetric(metric_id="Q-GEN-AMIHUD", label="Amihud 非流动性冲击 (每百万美元)", value=amihud, status=MetricStatus.OK if amihud is not None else MetricStatus.UNAVAILABLE_DEGRADED)
+    else:
+        metrics["Q-GEN-AMIHUD"] = QuantMetric(metric_id="Q-GEN-AMIHUD", label="Amihud 非流动性冲击", value=None, status=MetricStatus.UNAVAILABLE_DEGRADED)
+
+    spy_ref = bundle.reference_series.get("SPY")
+    spy_corr, spy_beta, _ = _corr_and_beta(bars, spy_ref, window=60, is_diff=False)
+    metrics["Q-GEN-SPY-BETA"] = QuantMetric(metric_id="Q-GEN-SPY-BETA", label="对 SPY 60日 β", value=spy_beta, status=MetricStatus.OK if spy_beta is not None else MetricStatus.UNAVAILABLE_DEGRADED)
+    metrics["Q-GEN-SPY-CORR60"] = QuantMetric(metric_id="Q-GEN-SPY-CORR60", label="与 SPY 60日相关性", value=spy_corr, status=MetricStatus.OK if spy_corr is not None else MetricStatus.UNAVAILABLE_DEGRADED)
+
+    if {"bid", "ask"}.issubset(bars.columns) and bars["bid"].notna().any() and bars["ask"].notna().any():
+        bid = _positive_series(bars["bid"])
+        ask = _positive_series(bars["ask"])
+        ba = ((ask - bid) / bars["close"] * 100.0).replace([np.inf, -np.inf], np.nan).dropna()
+        if not ba.empty:
+            sp_val = _clean_float(float(ba.iloc[-1]), 4)
+            sp_med = _clean_float(float(ba.iloc[-min(20, len(ba)):].median()), 4)
+            metrics["Q-GEN-SPREAD"] = QuantMetric(metric_id="Q-GEN-SPREAD", label="收盘买卖价差率", value=sp_val, unit="%", status=MetricStatus.OK if sp_val is not None else MetricStatus.UNAVAILABLE_DEGRADED)
+            metrics["Q-GEN-SPREAD-MED20"] = QuantMetric(metric_id="Q-GEN-SPREAD-MED20", label="20日买卖价差中位数", value=sp_med, unit="%", status=MetricStatus.OK if sp_med is not None else MetricStatus.UNAVAILABLE_DEGRADED)
+        else:
+            cs_s = _corwin_schultz_spread_series(bars)
+            cs_val = _clean_float(float(cs_s.iloc[-1]), 4) if not cs_s.empty else None
+            cs_med = _clean_float(float(cs_s.iloc[-min(20, len(cs_s)):].median()), 4) if not cs_s.empty else None
+            metrics["Q-GEN-SPREAD"] = QuantMetric(metric_id="Q-GEN-SPREAD", label="估计价差率 (Corwin-Schultz 代理)", value=cs_val, unit="%", status=MetricStatus.UNAVAILABLE_DEGRADED, note="缺 bid/ask，使用高低价代理")
+            metrics["Q-GEN-SPREAD-MED20"] = QuantMetric(metric_id="Q-GEN-SPREAD-MED20", label="20日估计价差中位数", value=cs_med, unit="%", status=MetricStatus.UNAVAILABLE_DEGRADED)
+    else:
+        cs_s = _corwin_schultz_spread_series(bars)
+        cs_val = _clean_float(float(cs_s.iloc[-1]), 4) if not cs_s.empty else None
+        cs_med = _clean_float(float(cs_s.iloc[-min(20, len(cs_s)):].median()), 4) if not cs_s.empty else None
+        metrics["Q-GEN-SPREAD"] = QuantMetric(metric_id="Q-GEN-SPREAD", label="估计价差率 (Corwin-Schultz 代理)", value=cs_val, unit="%", status=MetricStatus.UNAVAILABLE_DEGRADED, note="缺 bid/ask，使用高低价代理")
+        metrics["Q-GEN-SPREAD-MED20"] = QuantMetric(metric_id="Q-GEN-SPREAD-MED20", label="20日估计价差中位数", value=cs_med, unit="%", status=MetricStatus.UNAVAILABLE_DEGRADED)
+
+    meta = bundle.metadata
+    if bundle.asset_class == AssetClass.STOCK:
+        metrics.update(_ols_factors(bars, bundle.factors, spy_ref))
+        earn_days = None
+        if meta.next_earnings_date is not None and meta.next_earnings_date >= eff_date:
+            earn_days = count_xnys_sessions_between(eff_date, meta.next_earnings_date)
+        metrics["Q-STK-EARN-DAYS"] = QuantMetric(metric_id="Q-STK-EARN-DAYS", label="距下次财报交易日数", value=float(earn_days) if earn_days is not None else None, unit="日", status=MetricStatus.OK if earn_days is not None else MetricStatus.UNAVAILABLE_DEGRADED)
+        metrics["Q-STK-DEBT-ASSETS"] = QuantMetric(metric_id="Q-STK-DEBT-ASSETS", label="资产负债率", value=_clean_float(meta.debt_to_assets, 3), status=MetricStatus.OK if meta.debt_to_assets is not None else MetricStatus.UNAVAILABLE_DEGRADED)
+        metrics["Q-STK-INSIDER-SELL"] = QuantMetric(metric_id="Q-STK-INSIDER-SELL", label="内部人净卖出金额", value=_clean_float(meta.insider_net_sell_usd, 2), unit="USD", status=MetricStatus.OK if meta.insider_net_sell_usd is not None else MetricStatus.UNAVAILABLE_DEGRADED)
+
+    elif bundle.asset_class in (AssetClass.ETF, AssetClass.PM_ETF):
+        prem_id = "Q-ETF-PREM" if bundle.asset_class == AssetClass.ETF else "Q-PM-PREM"
+        if "nav" in bars.columns and bars["nav"].notna().any():
+            nav = _positive_series(bars["nav"])
+            prem_s = ((bars["close"] - nav) / nav * 100.0).replace([np.inf, -np.inf], np.nan).dropna()
+            if not prem_s.empty:
+                latest_prem = float(prem_s.iloc[-1])
+                tail20 = prem_s.iloc[-min(20, len(prem_s)):]
+                med20 = float(tail20.median())
+                mad20 = float((tail20 - med20).abs().median())
+                prem_z = (latest_prem - med20) / max(mad20, 0.05)
+                metrics[prem_id] = QuantMetric(metric_id=prem_id, label="收盘折溢价率", value=_clean_float(latest_prem), unit="%")
+                metrics["Q-ETF-PREM-MED20"] = QuantMetric(metric_id="Q-ETF-PREM-MED20", label="20日折溢价中位数", value=_clean_float(med20), unit="%")
+                metrics["Q-ETF-PREM-MAD20"] = QuantMetric(metric_id="Q-ETF-PREM-MAD20", label="20日折溢价 MAD", value=_clean_float(mad20), unit="%")
+                metrics["Q-ETF-PREM-Z"] = QuantMetric(metric_id="Q-ETF-PREM-Z", label="折溢价偏离倍数 (MAD)", value=_clean_float(prem_z))
+            else:
+                metrics[prem_id] = QuantMetric(metric_id=prem_id, label="收盘折溢价率", value=None, status=MetricStatus.UNAVAILABLE_DEGRADED)
+        else:
+            metrics[prem_id] = QuantMetric(metric_id=prem_id, label="收盘折溢价率", value=None, status=MetricStatus.UNAVAILABLE_DEGRADED, note="未提供 NAV 序列")
+
+        bmk_sym = (meta.benchmark_symbol or ("XAUUSD" if bundle.asset_class == AssetClass.PM_ETF else "SPY")).upper()
+        bmk_df = bundle.reference_series.get(bmk_sym)
+        if bmk_df is not None and not bmk_df.empty:
+            bmk = bmk_df[["date", "value"]].copy()
+            bmk["b_ret"] = _finite_returns(bmk["value"])
+            m_bmk = bars[["date", "ret"]].dropna().merge(bmk[["date", "b_ret"]].dropna(), on="date", how="inner")
+            if len(m_bmk) >= 20:
+                diff = m_bmk["ret"] - m_bmk["b_ret"]
+                te = _clean_float(float(diff.std(ddof=1) * np.sqrt(252) * 100.0))
+                td = _clean_float(float(diff.mean() * 252 * 100.0))
+                metrics["Q-ETF-TE"] = QuantMetric(metric_id="Q-ETF-TE", label=f"相对 {bmk_sym} 年化跟踪误差", value=te, unit="%")
+                metrics["Q-ETF-TD"] = QuantMetric(metric_id="Q-ETF-TD", label=f"相对 {bmk_sym} 年化跟踪偏离度", value=td, unit="%")
+            else:
+                metrics["Q-ETF-TE"] = QuantMetric(metric_id="Q-ETF-TE", label="年化跟踪误差", value=None, status=MetricStatus.SHORT_HISTORY)
+        else:
+            metrics["Q-ETF-TE"] = QuantMetric(metric_id="Q-ETF-TE", label="年化跟踪误差", value=None, status=MetricStatus.UNAVAILABLE_DEGRADED)
+
+        if bundle.asset_class == AssetClass.ETF:
+            f_etf = _ols_factors(bars, bundle.factors, spy_ref)
+            metrics["Q-ETF-BETA-M"] = f_etf["Q-STK-BETA-M"].model_copy(update={"metric_id": "Q-ETF-BETA-M"})
+            metrics["Q-ETF-BETA-S"] = f_etf["Q-STK-BETA-S"].model_copy(update={"metric_id": "Q-ETF-BETA-S"})
+            metrics["Q-ETF-BETA-V"] = f_etf["Q-STK-BETA-V"].model_copy(update={"metric_id": "Q-ETF-BETA-V"})
+            metrics["Q-ETF-CR10"] = QuantMetric(metric_id="Q-ETF-CR10", label="前十大持仓集中度 CR10", value=_clean_float(meta.cr10_pct, 2), unit="%", status=MetricStatus.OK if meta.cr10_pct is not None else MetricStatus.UNAVAILABLE_DEGRADED)
+            overlap_max = None
+            if meta.top_holdings and watchlist_holdings:
+                overlaps = []
+                for other_sym, other_map in watchlist_holdings.items():
+                    if other_sym == bundle.symbol or not other_map:
+                        continue
+                    common = set(meta.top_holdings.keys()) & set(other_map.keys())
+                    ov = sum(min(float(meta.top_holdings[k]), float(other_map[k])) for k in common)
+                    overlaps.append(ov)
+                if overlaps:
+                    overlap_max = round(max(overlaps), 2)
+            metrics["Q-ETF-OVERLAP"] = QuantMetric(metric_id="Q-ETF-OVERLAP", label="与观察池 ETF 最大持仓重叠度", value=overlap_max, unit="%", status=MetricStatus.OK if overlap_max is not None else MetricStatus.UNAVAILABLE_DEGRADED)
+            metrics["Q-ETF-EARN-5D-WEIGHT"] = QuantMetric(metric_id="Q-ETF-EARN-5D-WEIGHT", label="近5日财报成分股权重占比", value=_clean_float(meta.constituents_earnings_within_5d_weight * 100.0, 2) if meta.constituents_earnings_within_5d_weight is not None else None, unit="%", status=MetricStatus.OK if meta.constituents_earnings_within_5d_weight is not None else MetricStatus.UNAVAILABLE_DEGRADED)
+        else:
+            tips_corr, _, tips_delta = _corr_and_beta(bars, bundle.reference_series.get("DFII10"), window=60, is_diff=True)
+            dxy_corr, _, dxy_delta = _corr_and_beta(bars, bundle.reference_series.get("DTWEXBGS"), window=60, is_diff=False)
+            metrics["Q-PM-TIPS-CORR60"] = QuantMetric(metric_id="Q-PM-TIPS-CORR60", label="与 10Y TIPS 实际利率 60日相关性", value=tips_corr, status=MetricStatus.OK if tips_corr is not None else MetricStatus.UNAVAILABLE_DEGRADED)
+            metrics["Q-PM-TIPS-DELTA60"] = QuantMetric(metric_id="Q-PM-TIPS-DELTA60", label="60日实际利率变化", value=tips_delta, unit="%", status=MetricStatus.OK if tips_delta is not None else MetricStatus.UNAVAILABLE_DEGRADED)
+            metrics["Q-PM-DXY-CORR60"] = QuantMetric(metric_id="Q-PM-DXY-CORR60", label="与美元指数 60日相关性", value=dxy_corr, status=MetricStatus.OK if dxy_corr is not None else MetricStatus.UNAVAILABLE_DEGRADED)
+            metrics["Q-PM-DXY-DELTA60"] = QuantMetric(metric_id="Q-PM-DXY-DELTA60", label="60日美元指数变动", value=dxy_delta, status=MetricStatus.OK if dxy_delta is not None else MetricStatus.UNAVAILABLE_DEGRADED)
+            metrics["Q-PM-HAVEN-BREAKDOWN"] = QuantMetric(metric_id="Q-PM-HAVEN-BREAKDOWN", label="避险相关性失效标记 (对SPY>0.4)", value=1.0 if (spy_corr is not None and spy_corr > 0.40) else 0.0, status=MetricStatus.OK if spy_corr is not None else MetricStatus.UNAVAILABLE_DEGRADED)
+
+            gld_df = bundle.reference_series.get("GLD")
+            slv_df = bundle.reference_series.get("SLV")
+            if gld_df is not None and not gld_df.empty and bundle.symbol != "GLD":
+                gld_rets = _finite_returns(gld_df["value"])
+                gld_vol20, _ = _ann_vol(gld_rets, 20)
+                my_vol20 = metrics["Q-GEN-VOL20"].value
+                if gld_vol20 and gld_vol20 > 0 and my_vol20 is not None:
+                    metrics["Q-PM-VOL-RATIO-GLD"] = QuantMetric(metric_id="Q-PM-VOL-RATIO-GLD", label="相对 GLD 20日波动率倍数", value=_clean_float(my_vol20 / gld_vol20, 3), unit="x")
+
+            if gld_df is not None and slv_df is not None and not gld_df.empty and not slv_df.empty:
+                m_gsr = gld_df[["date", "value"]].rename(columns={"value": "gld"}).merge(slv_df[["date", "value"]].rename(columns={"value": "slv"}), on="date", how="inner")
+                m_gsr = m_gsr[(m_gsr["slv"] > 0) & (m_gsr["gld"] > 0)]
+                if not m_gsr.empty:
+                    gsr_series = m_gsr["gld"] / m_gsr["slv"]
+                    cur_gsr = float(gsr_series.iloc[-1])
+                    pctile = float((gsr_series.iloc[-min(250, len(gsr_series)):] <= cur_gsr).mean() * 100.0)
+                    metrics["Q-PM-GSR"] = QuantMetric(metric_id="Q-PM-GSR", label="GLD/SLV 金银比代理", value=_clean_float(cur_gsr))
+                    metrics["Q-PM-GSR-PCTILE"] = QuantMetric(metric_id="Q-PM-GSR-PCTILE", label="金银比250日分位", value=_clean_float(pctile, 1), unit="%")
+
+            if (meta.structure_type or "").upper() == "MINING" and gld_df is not None:
+                _, gld_beta, _ = _corr_and_beta(bars, gld_df, window=60, is_diff=False)
+                metrics["Q-PM-GLD-BETA"] = QuantMetric(metric_id="Q-PM-GLD-BETA", label="矿业 ETF 对 GLD β", value=gld_beta, status=MetricStatus.OK if gld_beta is not None else MetricStatus.UNAVAILABLE_DEGRADED)
+
+            if meta.cot_net_long_pctile is not None:
+                metrics["Q-PM-COT-PCTILE"] = QuantMetric(metric_id="Q-PM-COT-PCTILE", label="COT 净多头拥挤度分位", value=_clean_float(meta.cot_net_long_pctile, 1), unit="%")
+            if meta.roll_cost_annual_pct is not None:
+                metrics["Q-PM-ROLL-COST"] = QuantMetric(metric_id="Q-PM-ROLL-COST", label="期货展期年化成本", value=_clean_float(meta.roll_cost_annual_pct, 2), unit="%")
+            if meta.holdings_tonnes_change_20d is not None:
+                metrics["Q-PM-TONNES-20D"] = QuantMetric(metric_id="Q-PM-TONNES-20D", label="20日实物持仓变化", value=_clean_float(meta.holdings_tonnes_change_20d, 2), unit="吨")
+
+            upcoming_macro = [
+                count_xnys_sessions_between(eff_date, ev.date)
+                for ev in bundle.macro_events
+                if ev.date >= eff_date and ev.impact_level.upper() == "HIGH"
+            ]
+            metrics["Q-PM-MACRO-DAYS"] = QuantMetric(metric_id="Q-PM-MACRO-DAYS", label="距下次一级宏观窗口交易日数", value=float(min(upcoming_macro)) if upcoming_macro else None, unit="日", status=MetricStatus.OK if upcoming_macro else MetricStatus.UNAVAILABLE_DEGRADED)
+
+    return QuantSnapshot(
+        symbol=bundle.symbol,
+        asset_class=bundle.asset_class,
+        horizon=horizon,
+        as_of_date=eff_date,
+        last_bar_date=bundle.last_bar_date,
+        sample_days=sample_days,
+        is_data_stale=bundle.is_stale,
+        latest_close=latest_close,
+        metrics=metrics,
+    )
