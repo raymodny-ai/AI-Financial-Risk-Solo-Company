@@ -43,7 +43,11 @@ export const RiskApi = {
   runDeepDive: (payload) => apiFetch('/deep-dive/run', { method: 'POST', body: JSON.stringify(payload) }),
   runAllDeepDive: () => apiFetch('/watchlist/deep-dive-all', { method: 'POST' }),
 
-  getRuns: (limit = 20) => apiFetch(`/runs?limit=${limit}`),
+  getRuns: (limit = 20, mode = '') => {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (mode) params.set('mode', mode);
+    return apiFetch(`/runs?${params.toString()}`);
+  },
   getRun: (runId) => apiFetch(`/runs/${encodeURIComponent(runId)}`),
 
   getPendingCards: () => apiFetch('/cards/pending'),
@@ -63,6 +67,20 @@ export const RiskApi = {
   updateRules: (payload) => apiFetch('/rules', { method: 'PUT', body: JSON.stringify(payload) }),
 
   getSystemStatus: () => apiFetch('/system/status'),
+  getSystemLogs: ({ limit = 200, level = 'ALL', q = '' } = {}) => {
+    const params = new URLSearchParams({ limit: String(limit), level, q });
+    return apiFetch(`/system/logs?${params.toString()}`);
+  },
+  downloadSystemLogs: async () => {
+    const resp = await fetch(`${BASE}/system/logs/download`, { credentials: 'same-origin' });
+    if (resp.status === 401) {
+      window.dispatchEvent(new CustomEvent('risk-auth-required'));
+      throw new Error('需要登录总控台');
+    }
+    if (!resp.ok) throw new Error(`下载失败 (${resp.status})`);
+    return resp.text();
+  },
+  clearSystemLogs: () => apiFetch('/system/logs/clear', { method: 'POST' }),
   triggerBackup: () => apiFetch('/system/backup', { method: 'POST' }),
   reseedSamples: () => apiFetch('/system/seed', { method: 'POST' }),
 };

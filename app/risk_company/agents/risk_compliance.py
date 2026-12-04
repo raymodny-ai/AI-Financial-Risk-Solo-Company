@@ -156,7 +156,9 @@ async def run_risk_and_provenance(
             refs = [r for t in rules.yellow_alerts for r in t.evidence_refs if r in snapshot.metrics]
         else:
             base_rating = RiskRating.LOW_GREEN
-            summary = f"未触发红黄线，历史最大回撤 {mdd}% / 95% ES {es95}%，处于可控候选区间。"
+            mdd_str = f"{mdd}%" if mdd is not None else "暂无"
+            es95_str = f"{es95}%" if es95 is not None else "暂无"
+            summary = f"未触发红黄线，历史最大回撤 {mdd_str} / 95% ES {es95_str}，处于可控候选区间。"
             refs = [anchor_id] if anchor_id else []
 
         if not refs and anchor_id:

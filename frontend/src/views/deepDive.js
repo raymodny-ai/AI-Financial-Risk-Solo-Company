@@ -1,6 +1,12 @@
-/** View 3: On-Demand Deep Dive (5-Department Pipeline Execution + Timeline). */
+/** View 3: On-Demand Deep Dive (5-Department Pipeline Execution + Recent Runs). */
 import { RiskApi } from '../api.js';
 import { esc } from '../utils.js';
+
+function statusBadge(status) {
+  if (status === 'PENDING_REVIEW' || status === 'COMPLETED') return `<span class="badge badge-green">${esc(status)}</span>`;
+  if (status === 'RUNNING' || status === 'PENDING') return `<span class="badge badge-yellow">${esc(status)}</span>`;
+  return `<span class="badge badge-red">${esc(status || 'UNKNOWN')}</span>`;
+}
 
 export async function renderDeepDiveView(container, prefill = {}, { onCompletedCard = null } = {}) {
   container.innerHTML = `
@@ -35,6 +41,28 @@ export async function renderDeepDiveView(container, prefill = {}, { onCompletedC
       </div>
       <div id="deep-timeline" class="stack-form"></div>
     </div>
+
+    <div class="card" style="overflow-x:auto;">
+      <div class="card-header">
+        <h4>📜 最近深度体检运行队列</h4>
+        <button id="btn-deep-runs-refresh" type="button" class="btn btn-secondary btn-sm">🔄 刷新列表</button>
+      </div>
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>Run ID</th>
+            <th>标的</th>
+            <th>状态</th>
+            <th>大模型模式</th>
+            <th>当前进度</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="deep-runs-tbody">
+          <tr><td colspan="6" class="muted">加载最近深检记录中...</td></tr>
+        </tbody>
+      </table>
+    </div>
   `;
 
   const form = container.querySelector('#deep-form');
@@ -42,8 +70,59 @@ export async function renderDeepDiveView(container, prefill = {}, { onCompletedC
   const titleEl = container.querySelector('#deep-run-title');
   const statusEl = container.querySelector('#deep-run-status');
   const timelineEl = container.querySelector('#deep-timeline');
+  const runsTbody = container.querySelector('#deep-runs-tbody');
+  let activeTimer = null;
+
+  async function refreshRecentRuns() {
+    if (!document.body.contains(runsTbody)) return;
+    try {
+      const res = await RiskApi.getRuns(8, 'DEEP_DIVE');
+      if (!document.body.contains(runsTbody)) return;
+      const deepRuns = (res.runs || []).slice(0, 8);
+      if (deepRuns.length === 0) {
+        runsTbody.innerHTML = '<tr><td colspan="6" class="muted">暂无深度体检运行记录。</td></tr>';
+        return;
+      }
+      runsTbody.innerHTML = deepRuns
+        .map((r) => {
+          const steps = r.timeline || [];
+          const lastStep = steps.length > 0 ? steps[steps.length - 1] : null;
+          const stepSummary = lastStep
+            ? `${lastStep.department || lastStep.node} (${Math.round(lastStep.duration_ms || 0)}ms)`
+            : esc(r.current_node || '排队中');
+          const actionBtn = r.card_id
+            ? `<button class="btn btn-secondary btn-sm" data-open-card="${esc(r.card_id)}">查看体检卡</button>`
+            : '<span class="muted">--</span>';
+          return `
+            <tr>
+              <td class="mono" style="font-size:0.78rem;">${esc(r.run_id)}</td>
+              <td><strong>${esc(r.symbol)}</strong></td>
+              <td>${statusBadge(r.status)}</td>
+              <td class="mono" style="font-size:0.78rem;">${esc(r.llm_mode)}</td>
+              <td style="font-size:0.82rem;">${esc(stepSummary)}</td>
+              <td>${actionBtn}</td>
+            </tr>
+          `;
+        })
+        .join('');
+
+      runsTbody.querySelectorAll('[data-open-card]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          if (onCompletedCard) onCompletedCard(btn.dataset.openCard);
+        });
+      });
+    } catch (err) {
+      if (document.body.contains(runsTbody)) {
+        runsTbody.innerHTML = `<tr><td colspan="6" class="error-text">加载失败: ${esc(err.message)}</td></tr>`;
+      }
+    }
+  }
 
   async function startRun() {
+    if (activeTimer) {
+      clearInterval(activeTimer);
+      activeTimer = null;
+    }
     const symbol = container.querySelector('#d-symbol').value.trim().toUpperCase();
     const asset_class = container.querySelector('#d-asset').value;
     const horizon_tag = container.querySelector('#d-horizon').value;
@@ -51,14 +130,21 @@ export async function renderDeepDiveView(container, prefill = {}, { onCompletedC
 
     progCard.classList.remove('hidden');
     titleEl.textContent = `标的代码: ${symbol} (${horizon_tag === 'SWING' ? '[波段]' : '[配置]'})`;
+    statusEl.className = 'badge badge-yellow';
     statusEl.textContent = 'RUNNING';
     timelineEl.innerHTML = '<div class="muted">正在调度 5 部门状态图节点...</div>';
 
     try {
       const created = await RiskApi.runDeepDive({ symbol, asset_class, horizon_tag, focus_note, wait: false });
       const runId = created.run_id;
+      await refreshRecentRuns();
 
-      const timer = setInterval(async () => {
+      activeTimer = setInterval(async () => {
+        if (!document.body.contains(timelineEl)) {
+          clearInterval(activeTimer);
+          activeTimer = null;
+          return;
+        }
         try {
           const run = await RiskApi.getRun(runId);
           statusEl.textContent = run.status;
@@ -73,8 +159,10 @@ export async function renderDeepDiveView(container, prefill = {}, { onCompletedC
             .join('');
 
           if (run.status === 'PENDING_REVIEW' || run.status === 'COMPLETED') {
-            clearInterval(timer);
+            clearInterval(activeTimer);
+            activeTimer = null;
             statusEl.className = 'badge badge-green';
+            await refreshRecentRuns();
             if (run.card_id && onCompletedCard) {
               const btn = document.createElement('button');
               btn.className = 'btn btn-primary';
@@ -83,16 +171,20 @@ export async function renderDeepDiveView(container, prefill = {}, { onCompletedC
               timelineEl.appendChild(btn);
             }
           } else if (run.status === 'FAILED') {
-            clearInterval(timer);
+            clearInterval(activeTimer);
+            activeTimer = null;
             statusEl.className = 'badge badge-red';
             timelineEl.innerHTML += `<p class="error-text">${esc(run.error_message || '执行失败')}</p>`;
+            await refreshRecentRuns();
           }
         } catch (err) {
-          clearInterval(timer);
+          clearInterval(activeTimer);
+          activeTimer = null;
           timelineEl.innerHTML += `<p class="error-text">${esc(err.message)}</p>`;
         }
-      }, 900);
+      }, 1500);
     } catch (err) {
+      statusEl.className = 'badge badge-red';
       statusEl.textContent = 'FAILED';
       timelineEl.innerHTML = `<p class="error-text">${esc(err.message)}</p>`;
     }
@@ -103,7 +195,18 @@ export async function renderDeepDiveView(container, prefill = {}, { onCompletedC
     await startRun();
   });
 
+  container.querySelector('#btn-deep-runs-refresh')?.addEventListener('click', () => refreshRecentRuns());
+
+  await refreshRecentRuns();
+
   if (prefill.autoStart && prefill.symbol) {
     await startRun();
   }
+
+  return () => {
+    if (activeTimer) {
+      clearInterval(activeTimer);
+      activeTimer = null;
+    }
+  };
 }

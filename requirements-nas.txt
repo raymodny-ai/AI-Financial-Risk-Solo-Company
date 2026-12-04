@@ -1,6 +1,6 @@
 # Lean dependencies for Solo AI Risk Desk NAS deployment (no torch/tensorflow/streamlit/celery/redis)
-fastapi>=0.115.0,<1.0.0
-uvicorn[standard]>=0.30.0,<1.0.0
+fastapi>=0.115.0,<0.140.0
+uvicorn[standard]>=0.30.0,<0.52.0
 pydantic>=2.7.0,<3.0.0
 pydantic-settings>=2.3.0,<3.0.0
 SQLAlchemy>=2.0.30,<3.0.0

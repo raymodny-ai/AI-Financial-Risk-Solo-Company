@@ -63,3 +63,135 @@ async def test_router_enforces_call_cap_and_handles_network_error(monkeypatch):
     assert called is False
     assert mode2 == "RULE_BASED_FALLBACK"
     assert res2.summary == "capped-fallback"
+
+
+def test_router_allows_custom_local_base_url_without_api_key():
+    from app.risk_company.llm.router import _extract_json_text
+
+    local_router = LLMRouter(
+        provider="openai",
+        openai_base_url="http://192.168.1.208:8095/v1",
+        openai_api_key="",
+    )
+    assert local_router.is_live_configured() is True
+
+    cloud_router = LLMRouter(
+        provider="openai",
+        openai_base_url="https://api.openai.com/v1",
+        openai_api_key="",
+    )
+    assert cloud_router.is_live_configured() is False
+
+    cleaned = _extract_json_text('<think>draft {bad}</think>\n```json\n{"summary": "ok", "score": 7}\n```')
+    assert cleaned == '{"summary": "ok", "score": 7}'
+
+
+@pytest.mark.asyncio
+async def test_router_serializes_local_concurrency_across_for_run_clones(monkeypatch):
+    import asyncio
+    from app.risk_company.llm.router import _compact_json_schema
+
+    compact = _compact_json_schema(SampleOut.model_json_schema())
+    assert "title" not in compact
+    assert "title" not in compact["properties"]["summary"]
+
+    base_router = LLMRouter(
+        provider="openai",
+        openai_base_url="http://192.168.1.208:8095/v1",
+        openai_api_key="",
+    )
+    assert base_router.max_concurrent_requests == 1
+
+    cloud_router = LLMRouter(
+        provider="openai",
+        openai_base_url="https://api.openai.com/v1",
+        openai_api_key="sk-test",
+    )
+    assert cloud_router.max_concurrent_requests == 4
+
+    run_a = base_router.for_run()
+    run_b = base_router.for_run()
+    active = 0
+    peak = 0
+
+    async def slow_call(*args, **kwargs):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.03)
+        active -= 1
+        return '{"summary": "ok", "score": 9}'
+
+    monkeypatch.setattr(run_a, "_call_openai", slow_call)
+    monkeypatch.setattr(run_b, "_call_openai", slow_call)
+
+    res_a, res_b = await asyncio.gather(
+        run_a.generate_structured(ModelTier.REASONING, "s", "u", SampleOut, lambda: SampleOut(summary="fb", score=0)),
+        run_b.generate_structured(ModelTier.REASONING, "s", "u", SampleOut, lambda: SampleOut(summary="fb", score=0)),
+    )
+    assert peak == 1
+    assert res_a[1] == "LIVE" and res_b[1] == "LIVE"
+
+
+@pytest.mark.asyncio
+async def test_router_parses_sse_stream_with_keepalive_and_error_chunk(monkeypatch):
+    import httpx
+
+    sse_body = (
+        ": keep-alive\n\n"
+        'data: {"choices":[{"delta":{"reasoning_content":"thinking..."}}]}\n\n'
+        'data: {"choices":[{"delta":{"content":"{\\"summary\\":\\"stream"}}]}\n\n'
+        'data: {"choices":[{"delta":{"content":"-ok\\",\\"score\\":88}"}}]}\n\n'
+        "data: [DONE]\n\n"
+    ).encode("utf-8")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_body)
+
+    orig_async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: orig_async_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    router = LLMRouter(
+        provider="openai",
+        openai_base_url="http://192.168.1.208:8095/v1",
+        openai_api_key="",
+    )
+    assert router.use_stream is True
+    assert router.max_tokens >= 4096
+
+    res, mode = await router.generate_structured(
+        ModelTier.REASONING,
+        "sys",
+        "usr",
+        SampleOut,
+        lambda: SampleOut(summary="fb", score=0),
+    )
+    assert mode == "LIVE"
+    assert res == SampleOut(summary="stream-ok", score=88)
+
+    err_body = (
+        ": keep-alive\n\n"
+        'data: {"error":{"type":"structured_output_failed","message":"increase budget"}}\n\n'
+        "data: [DONE]\n\n"
+    ).encode("utf-8")
+
+    def err_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=err_body)
+
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: orig_async_client(transport=httpx.MockTransport(err_handler), **kwargs),
+    )
+    res_fb, mode_fb = await router.generate_structured(
+        ModelTier.REASONING,
+        "sys",
+        "usr",
+        SampleOut,
+        lambda: SampleOut(summary="fb-err", score=1),
+    )
+    assert mode_fb == "RULE_BASED_FALLBACK"
+    assert res_fb.summary == "fb-err"

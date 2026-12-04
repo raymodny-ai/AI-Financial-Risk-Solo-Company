@@ -132,3 +132,30 @@ async def test_empty_claims_and_bad_perspective_ref_cannot_bypass_provenance(tmp
     final_risk, _ = await run_risk_and_provenance(snap, bundle, briefs, debate, rules, HorizonTag.ALLOCATION, router)
     assert final_risk.provenance_passed is False
     assert "[⚠️ 溯源未通过]" in final_risk.executive_summary
+
+
+@pytest.mark.asyncio
+async def test_missing_data_ticker_never_formats_literal_none_percentage(tmp_path):
+    ensure_seed_samples(tmp_path)
+    provider = UserFeedDataProvider(tmp_path)
+    # INTC has no bar CSV -> sample_days == 0 and all numeric metrics are None
+    bundle = provider.load_bundle("INTC", AssetClass.STOCK, as_of_date=date(2026, 12, 2))
+    snap = compute_quant_snapshot(bundle, provider, HorizonTag.ALLOCATION, as_of_date=date(2026, 12, 2))
+    rules = evaluate_rules(snap, bundle, HorizonTag.ALLOCATION)
+    router = LLMRouter(provider="none")
+
+    briefs, _ = await run_specialist_briefs(snap, bundle, HorizonTag.ALLOCATION, router)
+    debate, _ = await run_bull_bear_debate(snap, briefs, rules, HorizonTag.ALLOCATION, router, rounds=2)
+    risk_res, _ = await run_risk_and_provenance(snap, bundle, briefs, debate, rules, HorizonTag.ALLOCATION, router)
+
+    serialized = (
+        " ".join(b.summary + " " + " ".join(b.key_risks) for b in briefs)
+        + " "
+        + " ".join(r.bull_argument + " " + r.bear_argument for r in debate.rounds)
+        + " "
+        + " ".join(debate.downside_liquidity_triggers)
+        + " "
+        + risk_res.executive_summary
+    )
+    assert "None%" not in serialized
+    assert risk_res.final_rating == RiskRating.HIGH_RED

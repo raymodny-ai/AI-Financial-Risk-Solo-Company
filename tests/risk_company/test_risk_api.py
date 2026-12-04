@@ -120,8 +120,15 @@ def test_auth_watchlist_radar_deep_dive_hitl_and_ingest(isolated_client: TestCli
     )
     assert r_ok_ing.status_code == 200
 
-    # 7. Weekly backtest & system backup endpoints
+    # 7. Weekly backtest, runs mode filter with card_id & system backup endpoints
     r_bt = client.post("/api/v1/risk/backtest/run", json={"as_of_date": "2026-12-02"})
     assert r_bt.status_code == 200
     r_bk = client.post("/api/v1/risk/system/backup")
     assert r_bk.status_code == 200
+
+    # Trigger another radar run then query /runs?mode=DEEP_DIVE&limit=1
+    assert client.post("/api/v1/risk/radar/run", json={"as_of_date": "2026-12-02"}).status_code == 200
+    deep_list = client.get("/api/v1/risk/runs?mode=DEEP_DIVE&limit=1").json()["runs"]
+    assert len(deep_list) == 1
+    assert deep_list[0]["run_id"] == run_id
+    assert deep_list[0]["card_id"] == card_id

@@ -126,11 +126,13 @@ async def _run_one_specialist(
             )
         # 宏观联动Agent
         refs = _valid_metric_refs(snapshot, ["Q-GEN-SPY-BETA", "Q-GEN-SPY-CORR60", "Q-PM-MACRO-DAYS", "Q-GEN-VAR95"]) + macro_ids
+        var95 = snapshot.get_value("Q-GEN-VAR95")
+        var95_str = f"{var95}%" if var95 is not None else "暂无"
         return SpecialistReport(
             department_role=role_name,
             focus_mode="FULL",
             summary=f"[FULL] 从美股宏观利率、美元及跨资产波动传导视角评估 {bundle.symbol}。",
-            key_risks=[f"宏观窗口倒计时及跨资产相关性波动（95%单日VaR={snapshot.get_value('Q-GEN-VAR95')}%）。"],
+            key_risks=[f"宏观窗口倒计时及跨资产相关性波动（95%单日VaR={var95_str}）。"],
             buffers=["已将美股基准 β 与尾部 ES 纳入量化底座监测。"],
             key_assumptions=["假设宏观日历事件未引发流动性系统性踩踏。"],
             evidence_refs=refs or ["Q-GEN-VAR95"],

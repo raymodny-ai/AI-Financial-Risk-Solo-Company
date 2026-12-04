@@ -39,6 +39,10 @@
             <span>⚙️</span>
             <span>红线与系统配置</span>
           </button>
+          <button class="nav-item" data-page="logs">
+            <span>📋</span>
+            <span>后台日志</span>
+          </button>
         </nav>
         <div class="sidebar-footer">
           <div id="llm-mode-pill" class="status-pill">检查运行状态...</div>
@@ -67,10 +71,13 @@
       </main>
     </div>
 
-    <!-- Real Workflow Timeline Terminal -->
+    <!-- Real Workflow Timeline & System Log Terminal -->
     <div id="workflow-terminal" class="terminal-window minimized">
       <div class="terminal-header">
-        <span>⚙️ 5部门流水线实时日志</span>
+        <div class="terminal-tabs">
+          <button class="terminal-tab active" data-term-tab="runs" type="button">⚙️ 流水线节点</button>
+          <button class="terminal-tab" data-term-tab="sys" type="button">📋 后台系统日志</button>
+        </div>
         <button id="toggle-terminal" class="btn-icon" title="展开/收起">▲</button>
       </div>
       <div class="terminal-body" id="terminal-logs">

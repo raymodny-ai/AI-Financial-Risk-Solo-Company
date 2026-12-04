@@ -151,7 +151,11 @@ export function renderRiskCardDetail(card, { readOnly = false, onSignedOff = nul
     </div>
 
     <h4 style="margin-bottom:8px;">📊 第1部门 · 确定性量化核心快照</h4>
-    <div class="metric-grid">${metricTiles}</div>
+    ${
+      metricTiles
+        ? `<div class="metric-grid">${metricTiles}</div>`
+        : '<div class="alert-box alert-yellow" style="margin-bottom:16px;">当前标的暂无有效日线量化指标（可能缺日线 CSV 或已触发数据完整性阻断），已由第1部门硬风控红线直接接管。</div>'
+    }
 
     <h4 style="margin-bottom:8px;">🛡️ 第4部门 · 三视角独立评级</h4>
     <div class="metric-grid">${perspHtml}</div>

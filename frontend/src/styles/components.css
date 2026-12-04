@@ -407,7 +407,15 @@
 }
 
 .terminal-window.minimized {
-  transform: translateY(calc(100% - 38px));
+  transform: none;
+}
+
+.terminal-window.minimized .terminal-header {
+  border-bottom: none;
+}
+
+.terminal-window.minimized .terminal-body {
+  display: none;
 }
 
 .terminal-header {
@@ -447,3 +455,107 @@
 .log-line.info { color: #86efac; }
 .log-line.warn { color: #fde047; }
 .log-line.error { color: #fda4af; }
+
+/* Terminal Dual Tabs */
+.terminal-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.terminal-tab {
+  background: transparent;
+  border: 1px solid transparent;
+  color: #94a3b8;
+  font-family: var(--font-family);
+  font-size: 0.76rem;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.terminal-tab:hover {
+  color: #e2e8f0;
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.terminal-tab.active {
+  color: #38e8b0;
+  background: rgba(56, 232, 176, 0.12);
+  border-color: rgba(56, 232, 176, 0.35);
+}
+
+/* Backend Log Viewer */
+.log-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.log-console {
+  background: #0b0f19;
+  border: 1px solid #242e45;
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  height: 520px;
+  max-height: calc(100vh - 340px);
+  min-height: 260px;
+  overflow-y: auto;
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  line-height: 1.5;
+}
+
+.log-entry {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 4px 6px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+  align-items: baseline;
+}
+
+.log-entry:hover {
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.log-ts {
+  color: #64748b;
+  flex-shrink: 0;
+}
+
+.log-lvl {
+  font-weight: 700;
+  font-size: 0.72rem;
+  padding: 0 5px;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+
+.log-mod {
+  color: #7dd3fc;
+  flex-shrink: 0;
+}
+
+.log-msg {
+  color: #e2e8f0;
+  word-break: break-word;
+}
+
+.log-msg-block {
+  flex-basis: 100%;
+  white-space: pre-wrap;
+  padding-left: 16px;
+  color: #cbd5e1;
+}
+
+.log-lvl-info .log-lvl { color: #4ade80; background: rgba(74, 222, 128, 0.12); }
+.log-lvl-warn .log-lvl { color: #facc15; background: rgba(250, 204, 21, 0.14); }
+.log-lvl-error .log-lvl { color: #fb7185; background: rgba(251, 113, 133, 0.16); }
+.log-lvl-error .log-msg { color: #fecdd3; }
+.log-lvl-debug .log-lvl { color: #94a3b8; background: rgba(148, 163, 184, 0.12); }
+.log-lvl-debug .log-msg { color: #94a3b8; }

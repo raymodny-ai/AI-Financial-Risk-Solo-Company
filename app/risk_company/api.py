@@ -14,6 +14,7 @@ from fastapi import (
     Request,
     Response,
 )
+from fastapi.responses import PlainTextResponse
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -33,6 +34,11 @@ from app.risk_company.data_providers.schemas import (
 )
 from app.risk_company.data_providers.seed_data import ensure_seed_samples
 from app.risk_company.llm.router import LLMRouter
+from app.risk_company.log_service import (
+    clear_system_logs,
+    read_raw_log_text,
+    read_system_logs,
+)
 from app.risk_company.models import (
     ReviewAudit,
     RiskCard,
@@ -261,8 +267,20 @@ async def trigger_watchlist_deep_dive_all(
 
 
 @risk_router.get("/runs", dependencies=[Depends(verify_desk_session)])
-async def list_runs(limit: int = Query(25, ge=1, le=100), db: Session = Depends(get_db)):
-    rows = db.query(WorkflowRun).order_by(WorkflowRun.started_at.desc()).limit(limit).all()
+async def list_runs(
+    limit: int = Query(25, ge=1, le=100),
+    mode: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+):
+    q = db.query(WorkflowRun)
+    if mode:
+        q = q.filter(WorkflowRun.mode == mode.strip().upper())
+    rows = q.order_by(WorkflowRun.started_at.desc()).limit(limit).all()
+    run_ids = [r.run_id for r in rows]
+    card_map = {}
+    if run_ids:
+        cards = db.query(RiskCard.run_id, RiskCard.card_id).filter(RiskCard.run_id.in_(run_ids)).all()
+        card_map = {rid: cid for rid, cid in cards}
     return {
         "runs": [
             {
@@ -276,6 +294,7 @@ async def list_runs(limit: int = Query(25, ge=1, le=100), db: Session = Depends(
                 "llm_mode": r.llm_mode,
                 "error_message": r.error_message,
                 "timeline": r.timeline or [],
+                "card_id": card_map.get(r.run_id),
                 "started_at": r.started_at.isoformat() if r.started_at else None,
                 "finished_at": r.finished_at.isoformat() if r.finished_at else None,
             }
@@ -541,3 +560,27 @@ async def get_system_status(request: Request, db: Session = Depends(get_db)):
         "scheduler_jobs": scheduler.get_jobs_summary() if scheduler else [],
         "timezone": settings.scheduler_timezone,
     }
+
+
+@risk_router.get("/system/logs", dependencies=[Depends(verify_desk_session)])
+async def get_system_logs(
+    limit: int = Query(200, ge=1, le=1000),
+    level: str = Query("ALL"),
+    q: str = Query(""),
+):
+    return await asyncio.to_thread(read_system_logs, settings.logs_dir, limit, level, q)
+
+
+@risk_router.get("/system/logs/download", dependencies=[Depends(verify_desk_session)])
+async def download_system_logs():
+    content = await asyncio.to_thread(read_raw_log_text, settings.logs_dir)
+    return PlainTextResponse(
+        content=content,
+        media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="risk_desk.log"'},
+    )
+
+
+@risk_router.post("/system/logs/clear", dependencies=[Depends(verify_desk_session)])
+async def truncate_system_logs():
+    return await asyncio.to_thread(clear_system_logs, settings.logs_dir)

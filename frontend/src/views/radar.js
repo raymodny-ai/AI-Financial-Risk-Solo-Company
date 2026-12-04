@@ -64,7 +64,9 @@ export async function renderRadarView(container, { onNavigateDeepDive = null, on
     tbody.innerHTML = items
       .map((item) => {
         const s = item.last_radar_summary || {};
-        const metricsStr = s.vol20 !== undefined ? `${esc(s.vol20 ?? '--')}% / ${esc(s.mdd ?? '--')}% / ${esc(s.var95 ?? '--')}%` : '--';
+        const fmtPct = (v) => (v !== null && v !== undefined ? `${esc(v)}%` : '--');
+        const hasAnyMetric = (s.vol20 !== undefined && s.vol20 !== null) || (s.mdd !== undefined && s.mdd !== null) || (s.var95 !== undefined && s.var95 !== null);
+        const metricsStr = hasAnyMetric ? `${fmtPct(s.vol20)} / ${fmtPct(s.mdd)} / ${fmtPct(s.var95)}` : '--';
         const premStr = s.prem !== undefined && s.prem !== null ? `${esc(s.prem)}%` : '--';
         const staleBadge = !item.last_radar_at
           ? '<span class="badge badge-tag">⚪ 待首次巡检</span>'

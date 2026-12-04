@@ -30,6 +30,8 @@ async def run_bull_bear_debate(
         mdd = snapshot.get_value("Q-GEN-MDD")
         es95 = snapshot.get_value("Q-GEN-ES95")
         adv20 = snapshot.get_value("Q-GEN-ADV20")
+        mdd_str = f"{mdd}%" if mdd is not None else "暂无有效数据"
+        es95_str = f"{es95}%" if es95 is not None else "暂无有效数据"
 
         r1 = DebateRound(
             round_num=1,
@@ -38,7 +40,11 @@ async def run_bull_bear_debate(
                 if adv20 is not None
                 else f"看多方认为 {snapshot.symbol} 具备独立配置逻辑，"
             )
-            + f"历史最大回撤 {mdd}% 与单日95% ES {es95}% 属于可观测范围。",
+            + (
+                f"历史最大回撤 {mdd_str} 与单日95% ES {es95_str} 属于可观测范围。"
+                if (mdd is not None or es95 is not None)
+                else "但当前尚缺量化历史回撤与尾部亏损数据，需等待日线数据补充后验证。"
+            ),
             bear_argument=(
                 f"看空排雷方反驳：当前已触发硬红线（{'；'.join(veto_msgs)}），属于结构或合规层面的不可忽视陷阱。"
                 if veto_msgs
@@ -63,7 +69,7 @@ async def run_bull_bear_debate(
         )
         triggers = veto_msgs + alert_msgs
         if not triggers:
-            triggers = [f"若单日跌幅突破 95% ES ({es95}%) 且成交量萎缩，立即停止介入。"]
+            triggers = [f"若单日跌幅突破 95% ES ({es95_str}) 且成交量萎缩，立即停止介入。"]
         return DebateTranscript(
             rounds=round_list,
             core_divergences=divergences,

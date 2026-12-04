@@ -8,6 +8,7 @@ import { renderRadarView } from './views/radar.js';
 import { renderDeepDiveView } from './views/deepDive.js';
 import { renderArchiveView } from './views/archive.js';
 import { renderSettingsView } from './views/settings.js';
+import { renderLogsView } from './views/logs.js';
 
 const PAGE_META = {
   inbox: { title: '待审总控台', sub: '1名人类总控 + 5大虚拟AI部门 · 入场前风险体检与终审签发' },
@@ -15,6 +16,7 @@ const PAGE_META = {
   'deep-dive': { title: '点名深度体检', sub: '唤醒 5 部门全流水线（量化 → 4路分析 → 多空辩论 → 三视角溯源）' },
   archive: { title: '决策档案与周度复盘', sub: 'SHA-256 不可变留痕 · 分层成熟期回测校准' },
   settings: { title: '风控红线与系统配置', sub: '三类资产硬阈值管理 · NAS 数据源与备份监控' },
+  logs: { title: '后台运行日志', sub: '实时追踪大模型调度、HTTP 请求、异常堆栈与系统审计' },
 };
 
 document.addEventListener('DOMContentLoaded', async () => {
@@ -35,6 +37,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   const terminal = initWorkflowTerminal();
   let currentPage = 'inbox';
   let pageState = {};
+  let pageCleanup = null;
 
   function updatePendingBadge(count) {
     if (!badgePending) return;
@@ -55,6 +58,10 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   async function renderPage(pageId, extra = {}) {
+    if (typeof pageCleanup === 'function') {
+      pageCleanup();
+      pageCleanup = null;
+    }
     currentPage = pageId;
     pageState = extra;
     navItems.forEach((n) => n.classList.toggle('active', n.dataset.page === pageId));
@@ -75,13 +82,15 @@ document.addEventListener('DOMContentLoaded', async () => {
           onRefreshBadge: refreshStatusPill,
         });
       } else if (pageId === 'deep-dive') {
-        await renderDeepDiveView(contentArea, extra, {
+        pageCleanup = await renderDeepDiveView(contentArea, extra, {
           onCompletedCard: (cardId) => renderPage('inbox', { cardId }),
         });
       } else if (pageId === 'archive') {
         await renderArchiveView(contentArea);
       } else if (pageId === 'settings') {
         await renderSettingsView(contentArea);
+      } else if (pageId === 'logs') {
+        pageCleanup = await renderLogsView(contentArea);
       }
       await terminal.syncLogs();
       await refreshStatusPill();
