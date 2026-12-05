@@ -1,295 +1,83 @@
-# 黄金新闻情感分析系统 (Gold News Sentiment Analysis System)
+# 1人AI风控工作台（Solo AI Risk Desk）
 
-一个基于机器学习的黄金新闻情感分析和价格预测系统,能够自动收集新闻、分析情感并预测黄金价格走势。
+面向个人投资者的 **1 名人类总控 + 5 大虚拟 AI 部门** 个人风控分析工作台，聚焦 **美股个股（STOCK）**、**美股 ETF（ETF）** 与 **主流贵金属 ETF（PM_ETF）** 的入场前量化排雷、多智能体对抗辩论、行级溯源校验与不可变终审留痕。
 
-## 🌟 主要功能
-
-- **📰 多源新闻采集**: 从NewsAPI、Yahoo Finance等多个来源自动采集黄金相关新闻
-- **🎭 多模型情感分析**: 集成VADER、TextBlob、FinBERT等多种情感分析模型
-- **📊 金价预测**: 使用LSTM、XGBoost等机器学习模型预测黄金价格
-- **📈 可视化仪表板**: 基于Streamlit的交互式数据可视化仪表板
-- **🔌 RESTful API**: 完整的FastAPI接口,支持所有核心功能
-
-## 🏗️ 技术架构
-
-### 后端技术栈
-- **FastAPI**: 高性能异步Web框架
-- **SQLAlchemy**: ORM数据库管理
-- **SQLite**: 轻量级数据库
-- **APScheduler**: 定时任务调度
-
-### 机器学习
-- **Transformers**: FinBERT金融情感分析
-- **TensorFlow/Keras**: LSTM时序预测模型
-- **XGBoost**: 梯度提升树预测
-- **VADER & TextBlob**: 传统情感分析
-
-### 前端展示
-- **Streamlit**: 交互式仪表板
-- **Plotly**: 动态图表可视化
-
-## 📋 系统要求
-
-- Python 3.8+
-- 4GB+ RAM (推荐8GB用于ML模型)
-- Windows/Linux/MacOS
-
-## 🚀 快速开始
-
-### 1. 克隆项目
-
-```bash
-git clone https://github.com/yourusername/gold-news-sentiment.git
-cd gold-news-sentiment
-```
-
-### 2. 安装依赖
-
-#### 完整安装 (包含所有ML功能)
-```bash
-pip install -r requirements.txt
-```
-
-#### 简化安装 (基础功能)
-```bash
-pip install -r requirements-simple.txt
-```
-
-### 3. 配置环境变量
-
-创建 `.env` 文件:
-
-```env
-# API配置
-API_HOST=127.0.0.1
-API_PORT=8000
-DEBUG=True
-
-# 数据库
-DATABASE_URL=sqlite:///./gold_news.db
-
-# NewsAPI密钥 (可选)
-NEWS_API_KEY=your_newsapi_key_here
-
-# 日志级别
-LOG_LEVEL=INFO
-```
-
-### 4. 初始化数据库
-
-```bash
-python -c "from app.models.database import create_tables; create_tables()"
-```
-
-### 5. 启动服务
-
-#### 启动API服务器
-```bash
-python main.py
-```
-
-访问: http://localhost:8000
-API文档: http://localhost:8000/docs
-
-#### 启动仪表板
-```bash
-python start_dashboard.py
-```
-或
-```bash
-streamlit run dashboard/app.py
-```
-
-访问: http://localhost:8501
-
-## 📁 项目结构
-
-```
-gold-news-sentiment/
-├── app/                        # 应用核心代码
-│   ├── api/                    # API路由
-│   │   └── routes.py          # 所有API端点
-│   ├── core/                   # 核心配置
-│   │   └── config.py          # 系统配置
-│   ├── models/                 # 数据模型
-│   │   ├── database.py        # 数据库连接
-│   │   └── schemas.py         # Pydantic模型
-│   └── services/               # 业务服务
-│       ├── news_collector.py  # 新闻采集
-│       ├── sentiment_analyzer.py  # 情感分析
-│       ├── prediction_model.py    # 价格预测
-│       └── data_manager.py    # 数据管理
-├── dashboard/                  # Streamlit仪表板
-│   └── app.py                 # 仪表板主文件
-├── models/                     # 保存的ML模型
-├── logs/                       # 日志文件
-├── main.py                     # API服务器入口
-├── start_dashboard.py          # 仪表板启动脚本
-├── requirements.txt            # 完整依赖
-├── requirements-simple.txt     # 简化依赖
-└── README.md                   # 项目文档
-```
-
-## 🔌 API端点
-
-### 核心端点
-
-- `GET /` - API根端点
-- `GET /api/v1/health` - 健康检查
-- `GET /api/info` - API信息
-
-### 新闻相关
-
-- `GET /api/v1/news` - 获取新闻列表
-- `GET /api/v1/news/{news_id}` - 获取单条新闻
-- `POST /api/v1/news/collect` - 手动触发新闻采集
-
-### 情感分析
-
-- `GET /api/v1/sentiment` - 获取情感分析结果
-- `POST /api/v1/sentiment/analyze` - 分析指定新闻
-
-### 价格预测
-
-- `GET /api/v1/predictions` - 获取价格预测
-- `POST /api/v1/predictions/train` - 训练预测模型
-- `POST /api/v1/predictions/predict` - 生成新预测
-
-### 金价数据
-
-- `GET /api/v1/gold-prices` - 获取历史金价
-- `POST /api/v1/gold-prices/fetch` - 更新金价数据
-
-### 分析报告
-
-- `GET /api/v1/analytics/sentiment-summary` - 情感分析摘要
-- `GET /api/v1/analytics/price-trends` - 价格趋势分析
-- `GET /api/v1/analytics/correlation` - 相关性分析
-
-## 🎨 仪表板功能
-
-1. **新闻监控**: 实时查看最新黄金新闻
-2. **情感分析**: 可视化情感分布和趋势
-3. **价格预测**: 查看AI预测的金价走势
-4. **相关性分析**: 分析情感与价格的关系
-5. **数据管理**: 手动触发数据收集和模型训练
-
-## 🧪 测试
-
-```bash
-# 测试系统启动
-python test_startup.py
-
-# 测试API
-python test_api.py
-
-# 检查系统状态
-python system_status.py
-```
-
-## 📊 数据源
-
-- **NewsAPI**: 全球新闻数据
-- **Yahoo Finance**: 金融新闻和金价数据
-- **FRED API**: 美联储经济数据 (可选)
-
-## 🤖 机器学习模型
-
-### 情感分析模型
-
-1. **VADER**: 规则基础情感分析
-2. **TextBlob**: 传统NLP情感分析
-3. **FinBERT**: 金融领域预训练BERT模型
-
-### 价格预测模型
-
-1. **LSTM**: 长短期记忆网络,用于时序预测
-2. **XGBoost**: 梯度提升树,用于特征工程预测
-3. **Ensemble**: 集成多个模型的预测结果
-
-## 🛠️ 开发指南
-
-### 添加新的数据源
-
-在 `app/services/news_collector.py` 中添加新的采集器类:
-
-```python
-class NewSourceCollector(BaseCollector):
-    async def collect_news(self, keywords, from_date, to_date):
-        # 实现采集逻辑
-        pass
-```
-
-### 自定义情感分析模型
-
-在 `app/services/sentiment_analyzer.py` 中扩展:
-
-```python
-def custom_sentiment_analysis(self, text):
-    # 实现自定义分析逻辑
-    pass
-```
-
-## ⚠️ 常见问题
-
-### 1. 导入错误
-确保已安装所有依赖:
-```bash
-pip install -r requirements.txt
-```
-
-### 2. 数据库错误
-重新创建数据库:
-```bash
-python -c "from app.models.database import create_tables; create_tables()"
-```
-
-### 3. 端口被占用
-修改 `.env` 文件中的 `API_PORT` 或 `DASHBOARD_PORT`
-
-### 4. ML模型加载失败
-首次运行时模型会自动下载,确保网络连接正常
-
-## 📝 更新日志
-
-### v1.0.0 (2025-10-26)
-- ✅ 完整的新闻采集系统
-- ✅ 多模型情感分析
-- ✅ LSTM/XGBoost价格预测
-- ✅ Streamlit可视化仪表板
-- ✅ RESTful API接口
-- ✅ 自动化定时任务
-
-## 🤝 贡献指南
-
-欢迎提交Issue和Pull Request!
-
-1. Fork 项目
-2. 创建特性分支 (`git checkout -b feature/AmazingFeature`)
-3. 提交更改 (`git commit -m 'Add some AmazingFeature'`)
-4. 推送到分支 (`git push origin feature/AmazingFeature`)
-5. 开启Pull Request
-
-## 📄 许可证
-
-本项目采用 MIT 许可证 - 详见 [LICENSE](LICENSE) 文件
-
-## 👥 作者
-
-- 您的名字 - [GitHub主页](https://github.com/yourusername)
-
-## 🙏 致谢
-
-- [FastAPI](https://fastapi.tiangolo.com/)
-- [Streamlit](https://streamlit.io/)
-- [Hugging Face Transformers](https://huggingface.co/transformers/)
-- [NewsAPI](https://newsapi.org/)
-
-## 📞 联系方式
-
-- 项目主页: https://github.com/yourusername/gold-news-sentiment
-- 问题反馈: https://github.com/yourusername/gold-news-sentiment/issues
+> 本项目默认采用 **单容器 / 单 Worker 进程** 架构运行，内置离线种子数据与纯 Python 确定性兜底引擎，既支持接入云端 OpenAI/Gemini 模型，也针对局域网私有推理服务做了流式保活与单卡排队适配。
 
 ---
 
-⭐ 如果这个项目对您有帮助,请给个Star!
+## 核心架构（1 + 5 部门流水线）
+
+1. **第 1 部门 · 量化风控计算部**（[quant/](file:///app/risk_company/quant/)）：零 LLM 确定性指标计算（20/60/250 日波动率、最大回撤、95%/99% VaR 与 ES、Amihud、Corwin-Schultz、因子归因、ETF 折溢价/CR10/跟踪误差、贵金属 TIPS/DXY 联动）与 `[配置]` / `[波段]` 双周期硬红线引擎。
+2. **第 2 部门 · 专项情报分析部**（[agents/specialists.py](file:///app/risk_company/agents/specialists.py)）：4 路并行角色（贵金属、股票、ETF、宏观联动），基于 `QuantSnapshot` 与新闻/公告事件生成简报。
+3. **第 3 部门 · 多空对抗辩论部**（[agents/debate.py](file:///app/risk_company/agents/debate.py)）：1–2 轮多空交锋，提炼核心分歧与下行/流动性触发点。
+4. **第 4 部门 · 独立风控与溯源质检部**（[agents/risk_compliance.py](file:///app/risk_company/agents/risk_compliance.py)）：输出保守/中性/激进三视角评级与 `ClaimRef` 引文，并执行确定性 `verify_provenance` 行级溯源与硬红线不可推翻拦截。
+5. **第 5 部门 · 体检卡归档与复盘部**（[orchestrator/](file:///app/risk_company/orchestrator/) / [review/backtest.py](file:///app/risk_company/review/backtest.py)）：纯 Python `StateGraph` 在 `human_review` 节点断点挂起（支持重启续跑），人工终审签发后生成 SHA-256 `ReviewAudit` 留痕，并支持周度分层成熟期回测校准。
+
+---
+
+## 技术栈与目录结构
+
+- **后端**：FastAPI + SQLAlchemy（SQLite WAL + `busy_timeout=5000`）+ `asyncio.to_thread` 异步卸载 + APScheduler
+- **前端**：Vite 5 + Vanilla HTML/CSS/JS（6 大视图：待审总控台、观察池与雷达、点名深检、档案与周度复盘、红线与系统配置、后台日志 + 双标签实时抽屉）
+- **核心模块**：
+  - `app/risk_company/auth.py`：Fail-Closed 会话 Cookie 鉴权、Double-Submit CSRF（`X-CSRF-Token`）与 `X-Ingest-Token` 校验
+  - `app/risk_company/llm/router.py`：`FAST` / `REASONING` 分层路由、跨请求单卡信号量、SSE `: keep-alive` 流式解析、指数退避重试与结构化 Token/Fallback 日志
+  - `app/risk_company/routes/`：按领域拆分的子路由（`auth`、`watchlist_radar`、`runs`、`cards_backtest`、`system`）
+  - `app/risk_company/orchestrator/`：`graph.py`（状态图）、`repository.py`（仓储与审计）、`workflow.py`（5 部门图装配）、`runner.py`（编排门面）
+  - `app/risk_company/log_service.py`：`risk_desk.log` 尾部检索、Traceback 多行聚合、导出与原地清空
+
+---
+
+## 安全与环境配置（`.env`）
+
+复制 `.env.example` 为 `.env`：
+
+- **访问鉴权（默认 Fail-Closed）**：
+  - `DESK_PASSWORD`：Web 总控台登录密码（未配置时默认拦截访问，除非显式设置 `DEV_ALLOW_NO_AUTH=true`）
+  - `INGEST_TOKEN`：数据投喂接口 `POST /api/v1/risk/feeds/ingest` 的 `X-Ingest-Token` 密钥
+  - `ALLOWED_ORIGINS` / `ALLOWED_HOSTS`：逗号分隔的 CORS 与 Host 白名单（NAS 部署需包含 NAS IP/域名）
+- **本地/局域网 AI 服务器接入示例**：
+  ```env
+  LLM_PROVIDER=openai
+  OPENAI_BASE_URL=http://192.168.1.208:8095/v1
+  OPENAI_API_KEY=
+  FAST_MODEL=qwen3.8-flash-next-custom-iq4xs
+  REASONING_MODEL=qwen3.8-flash-next-custom-iq4xs
+  MAX_CONCURRENT_DEEP_DIVES=1
+  LLM_MAX_CONCURRENCY=1
+  LLM_MAX_TOKENS=8192
+  LLM_TIMEOUT_SECONDS=240
+  LLM_STREAM=true
+  ```
+
+---
+
+## 本地运行与测试
+
+```bash
+# 安装后端依赖（推荐使用 requirements-nas.txt 或 virtualenv）
+pip install -r requirements-nas.txt
+
+# 构建原生前端
+npm --prefix frontend install
+npm --prefix frontend run build
+
+# 启动服务（必须单 Worker 运行以保证调度器与信号量唯一）
+uvicorn main:app --host 0.0.0.0 --port 8080 --workers 1
+
+# 运行全量自动化测试
+python -m pytest tests/risk_company/ --no-cov -v
+```
+
+---
+
+## NAS Docker 部署
+
+使用 `Dockerfile.nas` 与 `docker-compose.nas.yml`（已配置 `public.ecr.aws` 基础镜像、`network_mode: host` 与 `--workers 1`）：
+
+```bash
+docker compose -f docker-compose.nas.yml --env-file .env up -d --build
+```
+
+数据目录映射至 `./nas_data`（对应容器内 `/data/risk_desk.db`、`/data/user_feeds`、`/data/backups`、`/data/logs`）。

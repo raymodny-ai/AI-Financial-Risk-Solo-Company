@@ -194,3 +194,50 @@ def test_pm_silver_vol_ratio_and_etf_swing_double_mismatch_rules(tmp_path):
     snap_e = compute_quant_snapshot(etf_bundle, provider, HorizonTag.SWING, as_of_date=date(2026, 11, 30))
     res_e = evaluate_rules(snap_e, etf_bundle, HorizonTag.SWING)
     assert any(a.rule_id == "R-ETF-SWING-LIQ-MISMATCH" for a in res_e.yellow_alerts)
+
+
+def test_portfolio_exposure_correlation_triggers_concentration_alert(tmp_path):
+    from app.risk_company.quant.calculator import compute_portfolio_exposure
+
+    ensure_seed_samples(tmp_path)
+    provider = UserFeedDataProvider(tmp_path)
+    # Use two nearly identical synthetic price series to guarantee corr >= 0.80
+    rows_a = []
+    rows_b = []
+    for i in range(70):
+        d = (date(2026, 9, 1) + timedelta(days=i)).isoformat()
+        px_a = 100.0 + (i % 7) * 1.5 + i * 0.2
+        px_b = 50.0 + (i % 7) * 0.75 + i * 0.1 + (0.02 if i % 2 == 0 else -0.02)
+        rows_a.append({"date": d, "open": px_a, "high": px_a, "low": px_a, "close": px_a, "adj_close": px_a, "volume": 1_000_000})
+        rows_b.append({"date": d, "open": px_b, "high": px_b, "low": px_b, "close": px_b, "adj_close": px_b, "volume": 1_000_000})
+
+    bundle_b = MarketDataBundle(
+        symbol="SILV2",
+        asset_class=AssetClass.PM_ETF,
+        bars=pd.DataFrame(rows_b),
+        metadata=AssetMetadata(symbol="SILV2", asset_class=AssetClass.PM_ETF),
+        is_stale=False,
+    )
+    # Persist holding GOLD1 bars so provider can read it
+    (tmp_path / "bars" / "GOLD1.csv").write_text(pd.DataFrame(rows_a).to_csv(index=False), encoding="utf-8")
+
+    exposure = compute_portfolio_exposure(
+        bundle=bundle_b,
+        holdings=[{"symbol": "GOLD1", "asset_class": "PM_ETF", "is_holding": True, "target_weight": 20.0}],
+        provider=provider,
+    )
+    assert exposure["max_holding_corr"] >= 0.80
+    assert exposure["most_correlated_symbol"] == "GOLD1"
+    assert exposure["same_asset_class_count"] == 1
+
+    snap = compute_quant_snapshot(
+        bundle_b,
+        provider,
+        HorizonTag.ALLOCATION,
+        as_of_date=date(2026, 11, 9),
+        portfolio_holdings=[{"symbol": "GOLD1", "asset_class": "PM_ETF", "is_holding": True}],
+    )
+    assert snap.metrics["Q-PORT-MAX-CORR"].value >= 0.80
+    assert snap.metrics["Q-PORT-SAME-CLASS-CNT"].value == 1.0
+    rules_res = evaluate_rules(snap, bundle_b, HorizonTag.ALLOCATION)
+    assert any(a.rule_id == "PORTFOLIO_CONCENTRATION_RISK" for a in rules_res.yellow_alerts)

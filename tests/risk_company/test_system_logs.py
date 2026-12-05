@@ -112,6 +112,7 @@ def test_system_logs_endpoints_auth_filter_download_clear(log_api_client):
     assert client.post("/api/v1/risk/system/logs/clear").status_code == 401
 
     assert client.post("/api/v1/risk/auth/login", json={"password": "secret-pass"}).status_code == 200
+    csrf_headers = {"X-CSRF-Token": client.cookies.get("solo_risk_csrf", "")}
 
     res = client.get("/api/v1/risk/system/logs?level=ALL&q=AAPL&limit=50")
     assert res.status_code == 200
@@ -124,7 +125,8 @@ def test_system_logs_endpoints_auth_filter_download_clear(log_api_client):
     assert "attachment;" in dl.headers.get("content-disposition", "")
     assert "Starting AAPL deep dive" in dl.text
 
-    clr = client.post("/api/v1/risk/system/logs/clear")
+    assert client.post("/api/v1/risk/system/logs/clear").status_code == 403
+    clr = client.post("/api/v1/risk/system/logs/clear", headers=csrf_headers)
     assert clr.status_code == 200
     assert clr.json()["cleared"] is True
 

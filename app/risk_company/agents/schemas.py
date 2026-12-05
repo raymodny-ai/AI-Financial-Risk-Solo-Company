@@ -1,6 +1,6 @@
 """Schemas for Departments 2, 3, and 4 agent outputs and provenance checking."""
 from enum import Enum
-from typing import Dict, List
+from typing import Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -21,6 +21,15 @@ class ClaimRef(BaseModel):
     cited_values: Dict[str, float] = Field(default_factory=dict)
 
 
+class ToolEvidence(BaseModel):
+    """Structured read-only tool evidence automatically registered for Department 4 provenance."""
+
+    doc_id: str
+    tool_name: str
+    summary: str
+    metrics: Dict[str, float] = Field(default_factory=dict)
+
+
 class SpecialistReport(BaseModel):
     """Structured output from one of the 4 parallel Department 2 agents."""
 
@@ -31,6 +40,16 @@ class SpecialistReport(BaseModel):
     buffers: List[str] = Field(default_factory=list)
     key_assumptions: List[str] = Field(default_factory=list)
     evidence_refs: List[str] = Field(default_factory=list)
+
+
+class SideArgument(BaseModel):
+    """Isolated single-side advocacy brief (BULL or BEAR) for Department 3 Stage 1."""
+
+    side: Literal["BULL", "BEAR"]
+    thesis: str
+    key_evidence_refs: List[str] = Field(default_factory=list)
+    invalidation_triggers: List[str] = Field(default_factory=list)
+    confidence: float = Field(default=0.5, ge=0.0, le=1.0)
 
 
 class DebateRound(BaseModel):
@@ -88,3 +107,4 @@ class RiskAssessmentResult(BaseModel):
     provenance_passed: bool = True
     provenance_issues: List[ProvenanceIssue] = Field(default_factory=list)
     regenerated: bool = False
+    quarantined_raw_output: Optional[str] = None

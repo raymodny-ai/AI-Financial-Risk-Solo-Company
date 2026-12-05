@@ -3,8 +3,18 @@ import { RiskApi } from '../api.js';
 import { esc } from '../utils.js';
 
 export async function renderSettingsView(container) {
-  const [rulesRes, sysRes] = await Promise.all([RiskApi.getRules(), RiskApi.getSystemStatus()]);
+  const [rulesRes, sysRes, regRes] = await Promise.all([
+    RiskApi.getRules(),
+    RiskApi.getSystemStatus(),
+    RiskApi.getRegistry().catch(() => ({ seats: [], playbooks: [], tools: [], config: {} })),
+  ]);
   const t = rulesRes.thresholds || {};
+  const seats = regRes.seats || [];
+  const playbooks = regRes.playbooks || [];
+  const tools = regRes.tools || [];
+  const extCfg = regRes.config || {};
+  const enabledSeats = new Set(extCfg.enabled_seats || []);
+  const enabledTools = new Set(extCfg.enabled_tools || []);
 
   container.innerHTML = `
     <div class="two-col">
@@ -93,6 +103,79 @@ export async function renderSettingsView(container) {
         </div>
       </div>
     </div>
+
+    <div class="card" style="margin-top:16px;">
+      <div class="card-header">
+        <div>
+          <h3>🧩 AI 员工工位与技能扩展管理</h3>
+          <p class="muted">勾选启停第 2 部门平行 AI 员工与只读工具技能，保存后下一次深度体检即时生效（无需重启容器）。</p>
+        </div>
+        <button id="btn-reload-skills" type="button" class="btn btn-secondary btn-sm">🔄 热重载 Playbooks</button>
+      </div>
+      <form id="extensions-form" class="stack-form" style="margin-top:12px;">
+        <div class="two-col">
+          <div class="metric-tile">
+            <div class="m-label">已注册 AI 员工工位（AgentSeats）</div>
+            <div style="display:grid;gap:8px;margin-top:8px;">
+              ${seats
+                .map(
+                  (s) => `
+                  <label style="display:flex;align-items:flex-start;gap:8px;font-size:0.86rem;cursor:pointer;">
+                    <input type="checkbox" name="ext-seat" value="${esc(s.seat_id)}" ${enabledSeats.has(s.seat_id) ? 'checked' : ''} />
+                    <span>
+                      <strong>${esc(s.display_name)}</strong> <code class="muted">${esc(s.seat_id)}</code>
+                      ${s.default_enabled ? '<span class="badge badge-tag">核心默认</span>' : '<span class="badge badge-yellow">扩展工位</span>'}
+                      <div class="muted" style="font-size:0.76rem;">Tier: ${esc(s.model_tier)} · 授权工具: ${esc((s.allowed_tools || []).join(', ') || '无')}</div>
+                    </span>
+                  </label>`
+                )
+                .join('') || '<span class="muted">暂无已注册工位</span>'}
+            </div>
+          </div>
+
+          <div class="metric-tile">
+            <div class="m-label">只读工具技能（ReadOnlyTools）与预算上限</div>
+            <div style="display:grid;gap:8px;margin-top:8px;">
+              ${tools
+                .map(
+                  (tool) => `
+                  <label style="display:flex;align-items:flex-start;gap:8px;font-size:0.86rem;cursor:pointer;">
+                    <input type="checkbox" name="ext-tool" value="${esc(tool.name)}" ${enabledTools.has(tool.name) ? 'checked' : ''} />
+                    <span>
+                      <strong>${esc(tool.name)}</strong> <span class="badge badge-green">只读 (${esc(tool.timeout_sec)}s)</span>
+                      <div class="muted" style="font-size:0.76rem;">${esc(tool.description)}</div>
+                    </span>
+                  </label>`
+                )
+                .join('') || '<span class="muted">暂无已注册工具</span>'}
+            </div>
+            <div class="inline-form" style="margin-top:12px;">
+              <label class="muted">单工位最大工具轮次:</label>
+              <input id="ext-max-rounds" type="number" min="0" max="5" class="input" style="width:76px;" value="${esc(extCfg.max_tool_rounds_per_seat ?? 2)}" />
+              <label class="muted">最大 Playbook 份数:</label>
+              <input id="ext-max-pb" type="number" min="0" max="5" class="input" style="width:76px;" value="${esc(extCfg.max_playbooks_per_seat ?? 2)}" />
+            </div>
+          </div>
+        </div>
+
+        <div class="metric-tile">
+          <div class="m-label">已加载分析框架 Playbooks（Markdown）</div>
+          <ul style="padding-left:18px;margin:8px 0 0;font-size:0.84rem;display:grid;gap:4px;">
+            ${playbooks
+              .map(
+                (p) =>
+                  `<li><strong>${esc(p.name)}</strong> (<code>${esc(p.skill_id)}</code>) · 部门: ${esc((p.departments || []).join('/'))} · 资产: ${esc((p.asset_classes || []).join('/'))} · 触发告警: ${esc((p.trigger_alerts || []).join(', ') || '通用')}</li>`
+              )
+              .join('') || '<li class="muted">暂无加载 Playbook</li>'}
+          </ul>
+        </div>
+
+        <div class="actions">
+          <button type="submit" class="btn btn-primary">💾 保存工位与技能配置</button>
+          <span id="ext-msg" class="muted"></span>
+        </div>
+      </form>
+    </div>
   `;
 
   container.querySelector('#rules-form').addEventListener('submit', async (e) => {
@@ -137,5 +220,35 @@ export async function renderSettingsView(container) {
     const sysMsg = container.querySelector('#sys-msg');
     const res = await RiskApi.reseedSamples();
     sysMsg.textContent = `✓ 样本检查完成（新增观察池 ${res.watchlist_added} 项）`;
+  });
+
+  container.querySelector('#extensions-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const extMsg = container.querySelector('#ext-msg');
+    const selectedSeats = Array.from(container.querySelectorAll('input[name="ext-seat"]:checked')).map((el) => el.value);
+    const selectedTools = Array.from(container.querySelectorAll('input[name="ext-tool"]:checked')).map((el) => el.value);
+    const maxRounds = parseInt(container.querySelector('#ext-max-rounds')?.value ?? '2', 10);
+    const maxPb = parseInt(container.querySelector('#ext-max-pb')?.value ?? '2', 10);
+    try {
+      await RiskApi.updateExtensionsConfig({
+        enabled_seats: selectedSeats,
+        enabled_tools: selectedTools,
+        max_tool_rounds_per_seat: Number.isNaN(maxRounds) ? 2 : maxRounds,
+        max_playbooks_per_seat: Number.isNaN(maxPb) ? 2 : maxPb,
+      });
+      extMsg.textContent = '✓ AI 工位与技能扩展配置已保存（下次深检生效）';
+    } catch (err) {
+      extMsg.textContent = `保存失败: ${err.message}`;
+    }
+  });
+
+  container.querySelector('#btn-reload-skills')?.addEventListener('click', async () => {
+    const extMsg = container.querySelector('#ext-msg');
+    try {
+      const res = await RiskApi.reloadSkills();
+      if (extMsg) extMsg.textContent = `✓ 已热重载 ${res.reloaded} 份 Playbook 技能框架`;
+    } catch (err) {
+      if (extMsg) extMsg.textContent = `重载失败: ${err.message}`;
+    }
   });
 }

@@ -9,6 +9,7 @@ from app.risk_company.data_providers.schemas import AssetClass, HorizonTag
 from app.risk_company.data_providers.seed_data import ensure_seed_samples
 from app.risk_company.llm.router import LLMRouter
 from app.risk_company.models import (
+    PostMortemLesson,
     ReviewAudit,
     RiskCard,
     WatchlistItem,
@@ -158,3 +159,144 @@ async def test_concurrency_cap_of_two_and_partial_llm_fallback_status(tmp_path, 
     with SessionLocal() as db:
         card = db.query(RiskCard).filter_by(run_id=run_ids[0]).first()
         assert card.llm_mode == "PARTIAL_FALLBACK"
+
+
+@pytest.mark.asyncio
+async def test_async_checkpointer_and_thread_offloaded_db_writes(tmp_path):
+    import asyncio
+    from app.risk_company.orchestrator.graph import END, StateGraph
+
+    called = []
+
+    async def async_cp(step, node, state):
+        await asyncio.sleep(0.01)
+        called.append((step, node, state["v"]))
+
+    g = StateGraph()
+    g.add_node("n1", lambda st: {"v": st["v"] + 1})
+    g.set_entry_point("n1")
+    g.add_edge("n1", END)
+    compiled = g.compile()
+
+    out = await compiled.run({"v": 10}, checkpointer=async_cp)
+    assert out["v"] == 11
+    assert called == [(1, "n1", 11)]
+
+
+@pytest.mark.asyncio
+async def test_hard_veto_fast_reject_bypass_and_override_attribution(tmp_path, monkeypatch):
+    feeds_dir = tmp_path / "feeds"
+    ensure_seed_samples(feeds_dir)
+    SessionLocal = _make_session_factory(tmp_path)
+    router = LLMRouter(provider="none")
+    runner = RiskWorkflowRunner(SessionLocal, feeds_dir, router, max_concurrent_deep_dives=2)
+
+    import app.risk_company.orchestrator.runner as runner_mod
+    dept2_calls = 0
+    orig_briefs = runner_mod.run_specialist_briefs
+
+    async def count_briefs(*args, **kwargs):
+        nonlocal dept2_calls
+        dept2_calls += 1
+        return await orig_briefs(*args, **kwargs)
+
+    monkeypatch.setattr(runner_mod, "run_specialist_briefs", count_briefs)
+
+    # UGL triggers forced_high_red -> FAST_VETO skips departments 2-4
+    fast_run_id = await runner.run_deep_dive("UGL", AssetClass.PM_ETF, HorizonTag.ALLOCATION, as_of_date=date(2026, 12, 2))
+    assert dept2_calls == 0
+
+    with SessionLocal() as db:
+        fast_run = db.query(WorkflowRun).filter_by(run_id=fast_run_id).first()
+        assert fast_run.status == "PENDING_REVIEW"
+        assert fast_run.llm_mode == "ZERO_LLM_VETO"
+        fast_card = db.query(RiskCard).filter_by(run_id=fast_run_id).first()
+        assert fast_card.ai_rating == "HIGH_RED"
+        assert fast_card.card_payload.get("card_mode") == "FAST_VETO"
+
+        # HIGH_RED + APPROVE requires override_reason_code and invalidation_plan
+        with pytest.raises(ValueError):
+            submit_human_decision(db, fast_card.card_id, decision="APPROVE", notes="try bypass")
+
+        archived = submit_human_decision(
+            db,
+            fast_card.card_id,
+            decision="APPROVE",
+            notes="对冲组合系统风险",
+            override_reason_code="MACRO_HEDGE",
+            invalidation_plan="若真实利率突破2.5%立即清仓",
+            position_size_pct=5.0,
+        )
+        assert archived.status == "ARCHIVED"
+        audit = db.query(ReviewAudit).filter_by(card_id=fast_card.card_id).first()
+        assert audit.override_reason_code == "MACRO_HEDGE"
+        assert audit.invalidation_plan == "若真实利率突破2.5%立即清仓"
+        assert audit.position_size_pct == 5.0
+        assert audit.sealed_payload["override_reason_code"] == "MACRO_HEDGE"
+
+    # Appeal / bypass_hard_veto=True executes full 5 departments
+    appeal_run_id = await runner.run_deep_dive(
+        "UGL",
+        AssetClass.PM_ETF,
+        HorizonTag.ALLOCATION,
+        as_of_date=date(2026, 12, 2),
+        bypass_hard_veto=True,
+    )
+    assert dept2_calls == 1
+    with SessionLocal() as db:
+        appeal_card = db.query(RiskCard).filter_by(run_id=appeal_run_id).first()
+        assert appeal_card.card_payload.get("card_mode") == "FULL_PIPELINE"
+
+
+@pytest.mark.asyncio
+async def test_postmortem_lessons_injected_into_new_deep_dive_run(tmp_path, monkeypatch):
+    feeds_dir = tmp_path / "feeds"
+    ensure_seed_samples(feeds_dir)
+    SessionLocal = _make_session_factory(tmp_path)
+
+    with SessionLocal() as db:
+        db.add(WorkflowRun(run_id="R-HIST", symbol="GLD", asset_class="PM_ETF", horizon_tag="ALLOCATION", mode="DEEP_DIVE", status="COMPLETED"))
+        db.add(
+            RiskCard(
+                card_id="C-HIST-1",
+                run_id="R-HIST",
+                symbol="GLD",
+                asset_class="PM_ETF",
+                horizon_tag="ALLOCATION",
+                as_of_date=date(2026, 8, 1),
+                ai_rating="LOW_GREEN",
+                status="ARCHIVED",
+                human_decision="APPROVE",
+                card_payload={},
+            )
+        )
+        db.add(
+            PostMortemLesson(
+                card_id="C-HIST-1",
+                symbol="GLD",
+                asset_class="PM_ETF",
+                horizon_tag="ALLOCATION",
+                lesson_type="FALSE_GREEN_MISS",
+                regime_summary="回撤 15% / 阈 12%",
+                lesson_text="黄金在高实际利率斜率下出现回撤，须严格核查 DFII10",
+                weight=1.5,
+            )
+        )
+        db.commit()
+
+    captured_prompts = []
+    router = LLMRouter(provider="openai", openai_api_key="dummy")
+
+    async def capture_gen(self, tier, system_prompt, user_prompt, schema_cls, fallback_fn):
+        captured_prompts.append(system_prompt)
+        return fallback_fn(), "RULE_BASED_FALLBACK"
+
+    monkeypatch.setattr(LLMRouter, "generate_structured", capture_gen)
+    runner = RiskWorkflowRunner(SessionLocal, feeds_dir, router=router)
+    run_id = await runner.run_deep_dive("GLD", AssetClass.PM_ETF, HorizonTag.ALLOCATION, as_of_date=date(2026, 12, 2))
+
+    with SessionLocal() as db:
+        run_row = db.query(WorkflowRun).filter_by(run_id=run_id).first()
+        assert len(run_row.state_json.get("historical_lessons", [])) == 1
+    assert len(captured_prompts) >= 5
+    assert all("【历史误判警示】" in p for p in captured_prompts)

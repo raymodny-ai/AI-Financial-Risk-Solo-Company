@@ -75,6 +75,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         await renderInboxView(contentArea, {
           selectedCardId: extra.cardId || null,
           onBadgeUpdate: updatePendingBadge,
+          onAppealFastVeto: (prefill) => renderPage('deep-dive', prefill),
         });
       } else if (pageId === 'radar') {
         await renderRadarView(contentArea, {

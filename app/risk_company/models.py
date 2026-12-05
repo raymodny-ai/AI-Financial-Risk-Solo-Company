@@ -27,6 +27,8 @@ class WatchlistItem(Base):
     horizon_tag = Column(String(16), nullable=False, default="ALLOCATION")  # ALLOCATION | SWING
     display_name = Column(String(128), default="")
     enabled = Column(Boolean, nullable=False, default=True)
+    is_holding = Column(Boolean, nullable=False, default=False)
+    target_weight = Column(Float, nullable=True)
     last_radar_status = Column(String(24), default="UNKNOWN")  # LOW_GREEN | MEDIUM_YELLOW | HIGH_RED | UNKNOWN
     last_radar_at = Column(DateTime, nullable=True)
     last_data_date = Column(Date, nullable=True)
@@ -106,6 +108,9 @@ class ReviewAudit(Base):
     ai_rating = Column(String(24), nullable=False)
     human_decision = Column(String(24), nullable=False)
     human_notes = Column(Text, default="")
+    override_reason_code = Column(String(64), nullable=True)  # QUANT_NOISE | EVENT_PRICED_IN | SCALING_IN | MACRO_HEDGE | OTHER
+    invalidation_plan = Column(Text, nullable=True)
+    position_size_pct = Column(Float, nullable=True)
     sha256_hash = Column(String(64), nullable=False)
     sealed_payload = Column(JSONColumn, nullable=False)
     created_at = Column(DateTime, default=func.now())
@@ -122,7 +127,9 @@ class WeeklyBacktest(Base):
     pending_count = Column(Integer, nullable=False, default=0)
     ai_red_hit_rate = Column(Float, nullable=True)
     ai_green_miss_rate = Column(Float, nullable=True)
+    yellow_realized_rate = Column(Float, nullable=True)
     human_override_win_rate = Column(Float, nullable=True)
+    override_stats_by_reason = Column(JSONColumn, default=dict)
     details = Column(JSONColumn, default=list)
     calibration_suggestions = Column(JSONColumn, default=list)
     applied = Column(Boolean, nullable=False, default=False)
@@ -138,3 +145,20 @@ class RuleConfig(Base):
     config_key = Column(String(64), nullable=False, unique=True, index=True)
     config_value = Column(JSONColumn, nullable=False)
     updated_at = Column(DateTime, default=func.now(), onupdate=func.now())
+
+
+class PostMortemLesson(Base):
+    """Structured post-mortem memory distilled from matured backtests to warn Departments 2-4."""
+
+    __tablename__ = "post_mortem_lessons"
+
+    id = Column(Integer, primary_key=True, index=True)
+    card_id = Column(String(64), ForeignKey("risk_cards.card_id"), nullable=False, index=True)
+    symbol = Column(String(32), nullable=False, index=True)
+    asset_class = Column(String(32), nullable=False, index=True)
+    horizon_tag = Column(String(32), nullable=False, index=True)
+    lesson_type = Column(String(32), nullable=False)  # FALSE_GREEN_MISS | FALSE_RED_OVERRIDE | YELLOW_REALIZED
+    regime_summary = Column(String(256), default="")
+    lesson_text = Column(Text, nullable=False)
+    weight = Column(Float, nullable=False, default=1.0)
+    created_at = Column(DateTime, default=func.now())

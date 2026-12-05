@@ -1,7 +1,7 @@
 """Department 1 deterministic quantitative risk metrics calculator (zero LLM usage)."""
 import math
 from datetime import date
-from typing import Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
@@ -192,12 +192,69 @@ def _corr_and_beta(asset_df: pd.DataFrame, ref_df: Optional[pd.DataFrame], windo
     return corr, beta, delta
 
 
+def compute_portfolio_exposure(
+    bundle: MarketDataBundle,
+    holdings: Optional[List[Dict[str, Any]]],
+    provider: UserFeedDataProvider,
+    window: int = 60,
+) -> Dict[str, Any]:
+    """Compute rolling correlation exposure of bundle against existing portfolio holdings (0 Token)."""
+    target_sym = bundle.symbol.upper()
+    active_holdings = [
+        h for h in (holdings or [])
+        if h.get("is_holding", True) and str(h.get("symbol", "")).upper() and str(h.get("symbol", "")).upper() != target_sym
+    ]
+    same_asset_class_count = sum(
+        1 for h in active_holdings if str(h.get("asset_class", "")).upper() == bundle.asset_class.value
+    )
+    if not active_holdings or bundle.bars is None or bundle.bars.empty or "close" not in bundle.bars.columns:
+        return {
+            "max_holding_corr": None,
+            "most_correlated_symbol": None,
+            "same_asset_class_count": same_asset_class_count,
+        }
+
+    bars = bundle.bars.copy()
+    if "date" in bars.columns:
+        bars["date"] = pd.to_datetime(bars["date"]).dt.date
+    bars["close"] = _positive_series(bars["close"])
+    bars = bars.dropna(subset=["close"]).reset_index(drop=True)
+    if bars.empty:
+        return {
+            "max_holding_corr": None,
+            "most_correlated_symbol": None,
+            "same_asset_class_count": same_asset_class_count,
+        }
+    bars["adj_close"] = _positive_series(bars.get("adj_close", bars["close"])).fillna(bars["close"])
+    bars["ret"] = _finite_returns(bars["adj_close"])
+
+    best_corr: Optional[float] = None
+    best_sym: Optional[str] = None
+    for h in active_holdings:
+        h_sym = str(h.get("symbol", "")).upper()
+        try:
+            ref_df = provider.load_reference_series(h_sym)
+        except Exception:
+            ref_df = pd.DataFrame()
+        corr, _, _ = _corr_and_beta(bars, ref_df, window=window, is_diff=False)
+        if corr is not None and (best_corr is None or corr > best_corr):
+            best_corr = corr
+            best_sym = h_sym
+
+    return {
+        "max_holding_corr": best_corr,
+        "most_correlated_symbol": best_sym,
+        "same_asset_class_count": same_asset_class_count,
+    }
+
+
 def compute_quant_snapshot(
     bundle: MarketDataBundle,
     provider: UserFeedDataProvider,
     horizon: HorizonTag,
     watchlist_holdings: Optional[Dict[str, Dict[str, float]]] = None,
     as_of_date: Optional[date] = None,
+    portfolio_holdings: Optional[List[Dict[str, Any]]] = None,
 ) -> QuantSnapshot:
     """Compute all deterministic risk metrics for STOCK, ETF, or PM_ETF."""
     eff_date = as_of_date or bundle.expected_latest_session or date.today()
@@ -414,6 +471,25 @@ def compute_quant_snapshot(
             ]
             metrics["Q-PM-MACRO-DAYS"] = QuantMetric(metric_id="Q-PM-MACRO-DAYS", label="距下次一级宏观窗口交易日数", value=float(min(upcoming_macro)) if upcoming_macro else None, unit="日", status=MetricStatus.OK if upcoming_macro else MetricStatus.UNAVAILABLE_DEGRADED)
 
+    exposure = compute_portfolio_exposure(bundle, portfolio_holdings, provider, window=60)
+    max_h_corr = exposure["max_holding_corr"]
+    most_corr_sym = exposure["most_correlated_symbol"]
+    same_cls_cnt = exposure["same_asset_class_count"]
+    metrics["Q-PORT-MAX-CORR"] = QuantMetric(
+        metric_id="Q-PORT-MAX-CORR",
+        label=f"与已持仓资产最大60日相关性 ({most_corr_sym or '无'})",
+        value=max_h_corr,
+        status=MetricStatus.OK if max_h_corr is not None else MetricStatus.UNAVAILABLE_DEGRADED,
+        note=f"最高相关持仓: {most_corr_sym}" if most_corr_sym else "暂无已持仓对照标的",
+    )
+    metrics["Q-PORT-SAME-CLASS-CNT"] = QuantMetric(
+        metric_id="Q-PORT-SAME-CLASS-CNT",
+        label="同资产类别已持仓数量",
+        value=float(same_cls_cnt),
+        unit="只",
+        status=MetricStatus.OK,
+    )
+
     return QuantSnapshot(
         symbol=bundle.symbol,
         asset_class=bundle.asset_class,
@@ -423,5 +499,6 @@ def compute_quant_snapshot(
         sample_days=sample_days,
         is_data_stale=bundle.is_stale,
         latest_close=latest_close,
+        most_correlated_symbol=most_corr_sym,
         metrics=metrics,
     )

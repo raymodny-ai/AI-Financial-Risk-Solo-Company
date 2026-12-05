@@ -38,6 +38,7 @@ class QuantSnapshot(BaseModel):
     sample_days: int = 0
     is_data_stale: bool = False
     latest_close: Optional[float] = None
+    most_correlated_symbol: Optional[str] = None
     metrics: Dict[str, QuantMetric] = Field(default_factory=dict)
 
     def get_value(self, metric_id: str) -> Optional[float]:

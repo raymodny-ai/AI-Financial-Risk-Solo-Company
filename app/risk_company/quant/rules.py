@@ -277,6 +277,18 @@ def evaluate_rules(
                     )
                 )
 
+    port_max_corr = snapshot.get_value("Q-PORT-MAX-CORR")
+    if port_max_corr is not None and port_max_corr >= 0.80:
+        corr_sym = snapshot.most_correlated_symbol or "已持仓标的"
+        yellow_alerts.append(
+            RuleTrigger(
+                rule_id="PORTFOLIO_CONCENTRATION_RISK",
+                severity="YELLOW_ALERT",
+                message=f"与现有持仓 {corr_sym} 60日收益相关性达 {port_max_corr:.2f} (≥0.80)，存在组合集中度风险",
+                evidence_refs=["Q-PORT-MAX-CORR", "Q-PORT-SAME-CLASS-CNT"],
+            )
+        )
+
     forced_high_red = len(red_vetoes) > 0
     if forced_high_red:
         radar_status = "HIGH_RED"

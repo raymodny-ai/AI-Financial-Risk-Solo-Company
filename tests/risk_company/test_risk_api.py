@@ -66,20 +66,25 @@ def test_auth_watchlist_radar_deep_dive_hitl_and_ingest(isolated_client: TestCli
     r_unauth = client.get("/api/v1/risk/watchlist")
     assert r_unauth.status_code == 401
 
-    # Login sets HttpOnly cookie
+    # Login sets HttpOnly session cookie + CSRF cookie
     r_login = client.post("/api/v1/risk/auth/login", json={"password": "nas-secret"})
     assert r_login.status_code == 200
+    csrf_headers = {"X-CSRF-Token": client.cookies.get("solo_risk_csrf", "")}
     assert client.get("/api/v1/risk/watchlist").status_code == 200
 
+    # Unsafe POST without CSRF header must fail with 403
+    r_no_csrf = client.post("/api/v1/risk/watchlist", json={"symbol": "AAPL", "asset_class": "STOCK", "horizon_tag": "ALLOCATION", "display_name": "Apple"})
+    assert r_no_csrf.status_code == 403
+
     # 2. Add & patch watchlist item
-    r_add = client.post("/api/v1/risk/watchlist", json={"symbol": "AAPL", "asset_class": "STOCK", "horizon_tag": "ALLOCATION", "display_name": "Apple"})
+    r_add = client.post("/api/v1/risk/watchlist", headers=csrf_headers, json={"symbol": "AAPL", "asset_class": "STOCK", "horizon_tag": "ALLOCATION", "display_name": "Apple"})
     assert r_add.status_code == 200
-    r_patch = client.patch("/api/v1/risk/watchlist/AAPL", json={"horizon_tag": "SWING"})
+    r_patch = client.patch("/api/v1/risk/watchlist/AAPL", headers=csrf_headers, json={"horizon_tag": "SWING"})
     assert r_patch.status_code == 200
     assert r_patch.json()["horizon_tag"] == "SWING"
 
     # 3. Run lightweight radar (returns UGL as HIGH_RED and checks staleness)
-    r_radar = client.post("/api/v1/risk/radar/run", json={"as_of_date": "2026-12-02"})
+    r_radar = client.post("/api/v1/risk/radar/run", headers=csrf_headers, json={"as_of_date": "2026-12-02"})
     assert r_radar.status_code == 200
     radar_map = {item["symbol"]: item for item in r_radar.json()["results"]}
     assert radar_map["UGL"]["radar_status"] == "HIGH_RED"
@@ -88,6 +93,7 @@ def test_auth_watchlist_radar_deep_dive_hitl_and_ingest(isolated_client: TestCli
     # 4. Run on-demand deep dive synchronously (wait=true) -> creates PENDING_REVIEW card
     r_deep = client.post(
         "/api/v1/risk/deep-dive/run",
+        headers=csrf_headers,
         json={"symbol": "AAPL", "asset_class": "STOCK", "horizon_tag": "ALLOCATION", "focus_note": "检查现金流", "as_of_date": "2026-12-02", "wait": True},
     )
     assert r_deep.status_code == 200
@@ -100,10 +106,10 @@ def test_auth_watchlist_radar_deep_dive_hitl_and_ingest(isolated_client: TestCli
     card_id = pending[0]["card_id"]
 
     # 5. Founder HITL sign-off & duplicate sign-off 409 conflict
-    r_dec = client.post(f"/api/v1/risk/cards/{card_id}/decision", json={"decision": "APPROVE", "notes": "现金流稳健"})
+    r_dec = client.post(f"/api/v1/risk/cards/{card_id}/decision", headers=csrf_headers, json={"decision": "APPROVE", "notes": "现金流稳健"})
     assert r_dec.status_code == 200
     assert r_dec.json()["status"] == "ARCHIVED"
-    r_dup = client.post(f"/api/v1/risk/cards/{card_id}/decision", json={"decision": "REJECT", "notes": "dup"})
+    r_dup = client.post(f"/api/v1/risk/cards/{card_id}/decision", headers=csrf_headers, json={"decision": "REJECT", "notes": "dup"})
     assert r_dup.status_code == 409
 
     archive = client.get("/api/v1/risk/archive").json()["items"]
@@ -121,13 +127,13 @@ def test_auth_watchlist_radar_deep_dive_hitl_and_ingest(isolated_client: TestCli
     assert r_ok_ing.status_code == 200
 
     # 7. Weekly backtest, runs mode filter with card_id & system backup endpoints
-    r_bt = client.post("/api/v1/risk/backtest/run", json={"as_of_date": "2026-12-02"})
+    r_bt = client.post("/api/v1/risk/backtest/run", headers=csrf_headers, json={"as_of_date": "2026-12-02"})
     assert r_bt.status_code == 200
-    r_bk = client.post("/api/v1/risk/system/backup")
+    r_bk = client.post("/api/v1/risk/system/backup", headers=csrf_headers)
     assert r_bk.status_code == 200
 
     # Trigger another radar run then query /runs?mode=DEEP_DIVE&limit=1
-    assert client.post("/api/v1/risk/radar/run", json={"as_of_date": "2026-12-02"}).status_code == 200
+    assert client.post("/api/v1/risk/radar/run", headers=csrf_headers, json={"as_of_date": "2026-12-02"}).status_code == 200
     deep_list = client.get("/api/v1/risk/runs?mode=DEEP_DIVE&limit=1").json()["runs"]
     assert len(deep_list) == 1
     assert deep_list[0]["run_id"] == run_id

@@ -7,7 +7,7 @@ END = "__end__"
 
 NodeFn = Callable[[Dict[str, Any]], Any]
 RouterFn = Callable[[Dict[str, Any]], str]
-CheckpointHook = Callable[[int, str, Dict[str, Any]], None]
+CheckpointHook = Callable[[int, str, Dict[str, Any]], Any]
 
 
 class CompiledGraph:
@@ -62,7 +62,9 @@ class CompiledGraph:
 
             step += 1
             if checkpointer is not None:
-                checkpointer(step, current, copy.deepcopy(state))
+                cp_res = checkpointer(step, current, copy.deepcopy(state))
+                if inspect.isawaitable(cp_res):
+                    await cp_res
 
             nxt = self.next_node(current, state)
             if nxt in self.interrupt_before:

@@ -8,7 +8,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app.models.database import Base
 from app.risk_company.data_providers.provider import UserFeedDataProvider, get_xnys_calendar
-from app.risk_company.models import RiskCard, WorkflowRun
+from app.risk_company.models import PostMortemLesson, ReviewAudit, RiskCard, WeeklyBacktest, WorkflowRun
 from app.risk_company.review.backtest import run_weekly_backtest
 from app.risk_company.scheduler import backup_sqlite_db
 
@@ -130,3 +130,133 @@ def test_preliminary_allocation_card_excluded_from_calibration_and_low_green_app
         params = [s["param"] for s in bt.calibration_suggestions]
         assert "stock_debt_to_assets_max" in params
         assert "etf_max_cr10_pct" not in params
+
+
+def test_postmortem_lessons_yellow_rate_override_stats_and_symmetric_relaxation(tmp_path):
+    feeds_dir = tmp_path / "feeds"
+    (feeds_dir / "bars").mkdir(parents=True, exist_ok=True)
+    _, SessionLocal = _make_session_factory(tmp_path)
+
+    cal = get_xnys_calendar()
+    sessions = [s.date() for s in cal.sessions_in_range(pd.Timestamp("2026-08-01"), pd.Timestamp("2026-12-02"))]
+    entry_date = date(2026, 8, 20)
+
+    # CRASH_Y: MEDIUM_YELLOW realizes big drawdown; CALM_STK: HIGH_RED overridden APPROVE holds steady
+    rows_crash = [{"date": d.isoformat(), "open": 100.0 if d <= entry_date else 70.0, "high": 100.0, "low": 70.0, "close": 100.0 if d <= entry_date else 70.0, "adj_close": 100.0 if d <= entry_date else 70.0, "volume": 1_000_000} for d in sessions]
+    rows_calm = [{"date": d.isoformat(), "open": 100.0, "high": 101.0, "low": 99.0, "close": 102.0 if d > entry_date else 100.0, "adj_close": 102.0 if d > entry_date else 100.0, "volume": 1_000_000} for d in sessions]
+    pd.DataFrame(rows_crash).to_csv(feeds_dir / "bars" / "YELCRASH.csv", index=False)
+    pd.DataFrame(rows_calm).to_csv(feeds_dir / "bars" / "CALMSTK.csv", index=False)
+
+    with SessionLocal() as db:
+        db.add(WorkflowRun(run_id="RY", symbol="YELCRASH", asset_class="STOCK", horizon_tag="ALLOCATION", mode="DEEP_DIVE", status="COMPLETED"))
+        db.add(WorkflowRun(run_id="RC", symbol="CALMSTK", asset_class="STOCK", horizon_tag="ALLOCATION", mode="DEEP_DIVE", status="COMPLETED"))
+        db.add(
+            RiskCard(
+                card_id="C-YEL",
+                run_id="RY",
+                symbol="YELCRASH",
+                asset_class="STOCK",
+                horizon_tag="ALLOCATION",
+                as_of_date=entry_date,
+                ai_rating="MEDIUM_YELLOW",
+                status="ARCHIVED",
+                human_decision="WATCH",
+                card_payload={"latest_close": 100.0, "metrics": {"Q-GEN-VAR95": {"value": 1.5}}},
+            )
+        )
+        db.add(
+            RiskCard(
+                card_id="C-RED-OK",
+                run_id="RC",
+                symbol="CALMSTK",
+                asset_class="STOCK",
+                horizon_tag="ALLOCATION",
+                as_of_date=entry_date,
+                ai_rating="HIGH_RED",
+                forced_high_red=False,
+                status="ARCHIVED",
+                human_decision="APPROVE",
+                card_payload={"latest_close": 100.0, "metrics": {"Q-GEN-VAR95": {"value": 1.5}}},
+            )
+        )
+        db.add(
+            ReviewAudit(
+                card_id="C-RED-OK",
+                run_id="RC",
+                symbol="CALMSTK",
+                ai_rating="HIGH_RED",
+                human_decision="APPROVE",
+                override_reason_code="EVENT_PRICED_IN",
+                invalidation_plan="Stop if close < 92",
+                position_size_pct=5.0,
+                sha256_hash="h" * 64,
+                sealed_payload={},
+            )
+        )
+        db.commit()
+
+        provider = UserFeedDataProvider(feeds_dir)
+        bt = run_weekly_backtest(db, provider, as_of_date=date(2026, 12, 2))
+        assert bt.yellow_realized_rate == pytest.approx(1.0)
+        assert bt.override_stats_by_reason["EVENT_PRICED_IN"]["total"] == 1
+        assert bt.override_stats_by_reason["EVENT_PRICED_IN"]["wins"] == 1
+        assert bt.override_stats_by_reason["EVENT_PRICED_IN"]["win_rate"] == pytest.approx(1.0)
+        # Symmetric STOCK relaxation proposed (<=10% step)
+        stock_relax = [s for s in bt.calibration_suggestions if s["param"] == "stock_debt_to_assets_max" and s["proposed"] > s["current"]]
+        assert len(stock_relax) == 1
+        assert stock_relax[0]["proposed"] <= round(stock_relax[0]["current"] * 1.10 + 1e-6, 4)
+
+        lessons = db.query(PostMortemLesson).order_by(PostMortemLesson.card_id.asc()).all()
+        types = {l.card_id: l.lesson_type for l in lessons}
+        assert types["C-YEL"] == "YELLOW_REALIZED"
+        assert types["C-RED-OK"] == "FALSE_RED_OVERRIDE"
+
+        # Running backtest again must not duplicate lessons for the same card_id
+        run_weekly_backtest(db, provider, as_of_date=date(2026, 12, 2))
+        assert db.query(PostMortemLesson).count() == len(lessons)
+
+
+def test_relaxation_safety_cap_blocks_third_relaxation_in_30_days(tmp_path):
+    feeds_dir = tmp_path / "feeds"
+    (feeds_dir / "bars").mkdir(parents=True, exist_ok=True)
+    _, SessionLocal = _make_session_factory(tmp_path)
+
+    cal = get_xnys_calendar()
+    sessions = [s.date() for s in cal.sessions_in_range(pd.Timestamp("2026-08-01"), pd.Timestamp("2026-12-02"))]
+    entry_date = date(2026, 8, 20)
+    rows_calm = [{"date": d.isoformat(), "open": 100.0, "high": 101.0, "low": 99.0, "close": 101.0, "adj_close": 101.0, "volume": 1_000_000} for d in sessions]
+    pd.DataFrame(rows_calm).to_csv(feeds_dir / "bars" / "SAFEETF.csv", index=False)
+
+    with SessionLocal() as db:
+        # Simulate 2 already-applied relaxation runs in the past 30 days
+        for days_ago in (18, 7):
+            db.add(
+                WeeklyBacktest(
+                    run_date=date(2026, 12, 2) - timedelta(days=days_ago),
+                    matured_count=1,
+                    pending_count=0,
+                    calibration_suggestions=[{"param": "etf_max_cr10_pct", "current": 60.0, "proposed": 65.0, "action": "RELAX"}],
+                    applied=True,
+                )
+            )
+        db.add(WorkflowRun(run_id="RS", symbol="SAFEETF", asset_class="ETF", horizon_tag="ALLOCATION", mode="DEEP_DIVE", status="COMPLETED"))
+        db.add(
+            RiskCard(
+                card_id="C-RELAX-CAP",
+                run_id="RS",
+                symbol="SAFEETF",
+                asset_class="ETF",
+                horizon_tag="ALLOCATION",
+                as_of_date=entry_date,
+                ai_rating="HIGH_RED",
+                forced_high_red=False,
+                status="ARCHIVED",
+                human_decision="APPROVE",
+                card_payload={"latest_close": 100.0, "metrics": {"Q-GEN-VAR95": {"value": 1.5}}},
+            )
+        )
+        db.commit()
+
+        bt = run_weekly_backtest(db, UserFeedDataProvider(feeds_dir), as_of_date=date(2026, 12, 2))
+        relax_props = [s for s in (bt.calibration_suggestions or []) if s.get("proposed", 0) > s.get("current", 0)]
+        assert relax_props == []

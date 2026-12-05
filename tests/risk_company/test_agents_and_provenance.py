@@ -33,7 +33,7 @@ async def test_parallel_specialists_debate_and_clean_provenance_offline(tmp_path
 
     briefs, mode_s = await run_specialist_briefs(snap, bundle, HorizonTag.ALLOCATION, router)
     assert mode_s == "RULE_BASED_FALLBACK"
-    assert len(briefs) == 4
+    assert 2 <= len(briefs) <= 4
     full_roles = [b.department_role for b in briefs if b.focus_mode == "FULL"]
     assert set(full_roles) == {"股票专职Agent", "宏观联动Agent"}
 
@@ -90,7 +90,7 @@ async def test_provenance_catches_fake_ref_mismatch_and_hard_veto_overrides_ai(t
     monkeypatch.setattr(router, "generate_structured", fake_generate)
 
     final_risk, _ = await run_risk_and_provenance(snap, bundle, briefs, debate, rules, HorizonTag.ALLOCATION, router)
-    assert calls == 2  # initial attempt + 1 regeneration retry
+    assert calls == 4  # initial split (2 calls) + 1 regeneration retry (2 calls)
     assert final_risk.regenerated is True
     assert final_risk.final_rating == RiskRating.HIGH_RED  # hard veto overrides AI
     assert final_risk.provenance_passed is False
@@ -159,3 +159,123 @@ async def test_missing_data_ticker_never_formats_literal_none_percentage(tmp_pat
     )
     assert "None%" not in serialized
     assert risk_res.final_rating == RiskRating.HIGH_RED
+
+
+@pytest.mark.asyncio
+async def test_double_provenance_failure_degrades_to_quant_only_and_quarantines_ai_text(tmp_path, monkeypatch):
+    ensure_seed_samples(tmp_path)
+    provider = UserFeedDataProvider(tmp_path)
+    bundle = provider.load_bundle("AAPL", AssetClass.STOCK, as_of_date=date(2026, 12, 2))
+    snap = compute_quant_snapshot(bundle, provider, HorizonTag.ALLOCATION, as_of_date=date(2026, 12, 2))
+    rules = evaluate_rules(snap, bundle, HorizonTag.ALLOCATION)
+    router = LLMRouter(provider="openai", openai_api_key="dummy")
+
+    briefs, _ = await run_specialist_briefs(snap, bundle, HorizonTag.ALLOCATION, LLMRouter(provider="none"))
+    debate, _ = await run_bull_bear_debate(snap, briefs, rules, HorizonTag.ALLOCATION, LLMRouter(provider="none"), rounds=1)
+
+    async def always_hallucinate(*args, **kwargs):
+        return (
+            RiskAssessmentDraft(
+                perspectives=[
+                    PerspectiveAssessment(perspective="conservative", rating=RiskRating.LOW_GREEN, rationale="ok", evidence_refs=["Q-FAKE-1"]),
+                    PerspectiveAssessment(perspective="neutral", rating=RiskRating.LOW_GREEN, rationale="ok", evidence_refs=["Q-GEN-VOL20"]),
+                    PerspectiveAssessment(perspective="aggressive", rating=RiskRating.LOW_GREEN, rationale="ok", evidence_refs=["Q-GEN-VOL20"]),
+                ],
+                executive_summary="Hallucinated buy buy buy 999%",
+                claims=[ClaimRef(text="Fake number", evidence_refs=["Q-FAKE-1"])],
+            ),
+            "LIVE",
+        )
+
+    monkeypatch.setattr(router, "generate_structured", always_hallucinate)
+    res, mode = await run_risk_and_provenance(snap, bundle, briefs, debate, rules, HorizonTag.ALLOCATION, router)
+
+    assert res.regenerated is True
+    assert res.provenance_passed is False
+    assert mode == "PROVENANCE_DEGRADED"
+    assert "Hallucinated buy buy buy" not in res.executive_summary
+    assert res.quarantined_raw_output is not None
+    assert "Hallucinated buy buy buy" in res.quarantined_raw_output
+    assert all(ref in snap.metrics for c in res.claims for ref in c.evidence_refs)
+
+
+@pytest.mark.asyncio
+async def test_phase2_dynamic_specialists_two_stage_debate_and_split_compliance(tmp_path, monkeypatch):
+    from app.risk_company.agents.schemas import SideArgument
+    from app.risk_company.data_providers.schemas import AssetMetadata, FeedEvent, MarketDataBundle
+
+    ensure_seed_samples(tmp_path)
+    provider = UserFeedDataProvider(tmp_path)
+    base_bundle = provider.load_bundle("AAPL", AssetClass.STOCK, as_of_date=date(2026, 12, 2))
+    # Build isolated STOCK bundle with NO cross-asset keywords and low SPY correlation
+    isolated_bundle = MarketDataBundle(
+        symbol="ACME",
+        asset_class=AssetClass.STOCK,
+        bars=base_bundle.bars.copy(),
+        metadata=AssetMetadata(symbol="ACME", asset_class=AssetClass.STOCK, name="ACME Bio"),
+        events=[FeedEvent(doc_id="DOC-ACME-1", date=date(2026, 12, 1), title="临床进度更新", summary="常规研发推进", event_type="COMPANY")],
+        macro_events=[],
+        reference_series={},
+        is_stale=False,
+    )
+    snap_low = compute_quant_snapshot(isolated_bundle, provider, HorizonTag.ALLOCATION, as_of_date=date(2026, 12, 2))
+    snap_low.metrics["Q-GEN-SPY-CORR60"].value = 0.12
+    rules_low = evaluate_rules(snap_low, isolated_bundle, HorizonTag.ALLOCATION)
+
+    briefs_dyn, _ = await run_specialist_briefs(snap_low, isolated_bundle, HorizonTag.ALLOCATION, LLMRouter(provider="none"))
+    assert [b.department_role for b in briefs_dyn] == ["股票专职Agent", "宏观联动Agent"]
+
+    # High SPY corr wakes LIGHT_CROSS ETF specialist
+    snap_low.metrics["Q-GEN-SPY-CORR60"].value = 0.72
+    briefs_high, _ = await run_specialist_briefs(snap_low, isolated_bundle, HorizonTag.ALLOCATION, LLMRouter(provider="none"))
+    assert len(briefs_high) >= 3
+    assert any(b.department_role == "ETF专职Agent" and b.focus_mode == "LIGHT_CROSS" for b in briefs_high)
+
+    # Verify Debate runs Stage 1 (2 SideArgument calls: BULL & BEAR isolated) + Stage 2 (DebateTranscript)
+    debate_router = LLMRouter(provider="openai", openai_api_key="k")
+    seen_calls = []
+
+    async def fake_debate_gen(tier, system_prompt, user_prompt, schema_cls, fallback_fn):
+        seen_calls.append((tier.value, schema_cls.__name__, system_prompt, user_prompt))
+        if schema_cls is SideArgument:
+            side = "BULL" if "做多研究员" in system_prompt else "BEAR"
+            return SideArgument(side=side, thesis=f"{side} thesis", key_evidence_refs=["Q-GEN-VOL20"], invalidation_triggers=["trigger"], confidence=0.7), "LIVE"
+        return fallback_fn(), "LIVE"
+
+    monkeypatch.setattr(debate_router, "generate_structured", fake_debate_gen)
+    transcript, d_mode = await run_bull_bear_debate(snap_low, briefs_dyn, rules_low, HorizonTag.ALLOCATION, debate_router, rounds=2)
+    assert d_mode == "LIVE"
+    assert len(seen_calls) == 3
+    assert seen_calls[0][1] == "SideArgument" and seen_calls[1][1] == "SideArgument"
+    assert seen_calls[2][1] == "DebateTranscript" and seen_calls[2][0] == "REASONING"
+    # Stage 1 prompts must not contain the opposite side's thesis
+    assert "BEAR thesis" not in seen_calls[0][3]
+    assert "BULL thesis" not in seen_calls[1][3]
+
+    # Verify Dept 4 runs TWO independent calls (Conservative red-team vs Neutral+Aggressive)
+    comp_router = LLMRouter(provider="openai", openai_api_key="k")
+    comp_calls = []
+
+    async def fake_comp_gen(tier, system_prompt, user_prompt, schema_cls, fallback_fn):
+        comp_calls.append((schema_cls.__name__, system_prompt))
+        if "红队" in system_prompt or "Conservative" in system_prompt:
+            return RiskAssessmentDraft(
+                perspectives=[PerspectiveAssessment(perspective="conservative", rating=RiskRating.MEDIUM_YELLOW, rationale="tail risk", evidence_refs=["Q-GEN-VOL20"])],
+                executive_summary="Conservative summary",
+                claims=[ClaimRef(text="Vol observed", evidence_refs=["Q-GEN-VOL20"])],
+            ), "LIVE"
+        return RiskAssessmentDraft(
+            perspectives=[
+                PerspectiveAssessment(perspective="neutral", rating=RiskRating.LOW_GREEN, rationale="balanced", evidence_refs=["Q-GEN-VOL20"]),
+                PerspectiveAssessment(perspective="aggressive", rating=RiskRating.LOW_GREEN, rationale="upside", evidence_refs=["Q-GEN-VOL20"]),
+            ],
+            executive_summary="Neutral/Aggressive summary",
+            claims=[ClaimRef(text="Neutral view", evidence_refs=["Q-GEN-VOL20"])],
+        ), "LIVE"
+
+    monkeypatch.setattr(comp_router, "generate_structured", fake_comp_gen)
+    risk_res, r_mode = await run_risk_and_provenance(snap_low, isolated_bundle, briefs_dyn, transcript, rules_low, HorizonTag.ALLOCATION, comp_router)
+    assert r_mode == "LIVE"
+    assert len(comp_calls) == 2
+    assert len(risk_res.perspectives) == 3
+    assert risk_res.final_rating == RiskRating.MEDIUM_YELLOW  # Conservative YELLOW aggregated cleanly

@@ -195,3 +195,65 @@ async def test_router_parses_sse_stream_with_keepalive_and_error_chunk(monkeypat
     )
     assert mode_fb == "RULE_BASED_FALLBACK"
     assert res_fb.summary == "fb-err"
+
+
+@pytest.mark.asyncio
+async def test_router_exponential_backoff_and_structured_telemetry(monkeypatch, caplog):
+    import asyncio
+    import logging
+    import httpx
+    from app.risk_company.llm.router import _classify_error_reason
+
+    assert _classify_error_reason(httpx.ReadTimeout("slow")) == "READ_TIMEOUT"
+    assert _classify_error_reason(RuntimeError("finish_reason=length")) == "LENGTH_TRUNCATED"
+
+    sleeps = []
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    attempts = 0
+    sse_with_usage = (
+        'data: {"choices":[{"delta":{"content":"{\\"summary\\":\\"recovered\\",\\"score\\":99}"}}]}\n\n'
+        'data: {"choices":[],"usage":{"prompt_tokens":120,"completion_tokens":35,"total_tokens":155}}\n\n'
+        "data: [DONE]\n\n"
+    ).encode("utf-8")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(429, headers={"Retry-After": "0.5"}, json={"error": "rate limit"})
+        if attempts == 2:
+            return httpx.Response(502, text="bad gateway")
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_with_usage)
+
+    orig_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: orig_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+
+    caplog.set_level(logging.INFO, logger="app.risk_company.llm.router")
+    router = LLMRouter(
+        provider="openai",
+        openai_base_url="http://192.168.1.208:8095/v1",
+        openai_api_key="",
+        max_retries=3,
+    )
+    res, mode = await router.generate_structured(
+        ModelTier.REASONING,
+        "sys",
+        "usr",
+        SampleOut,
+        lambda: SampleOut(summary="fb", score=0),
+    )
+    assert mode == "LIVE"
+    assert res == SampleOut(summary="recovered", score=99)
+    assert attempts == 3
+    assert len(sleeps) == 2
+    assert sleeps[0] == 0.5  # respected Retry-After
+    assert any("tier=REASONING" in r.message and "tokens=120/35/155" in r.message for r in caplog.records)

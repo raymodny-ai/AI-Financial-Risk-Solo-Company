@@ -13,6 +13,16 @@ class RiskWorkflowState(TypedDict, total=False):
     focus_note: str
     as_of_date: str
     debate_rounds: int
+    bypass_hard_veto: bool
+    card_mode: str  # FULL_PIPELINE | FAST_VETO
+    historical_lessons: List[Dict[str, Any]]
+    enabled_seats: List[str]
+    enabled_tools: List[str]
+    max_tool_rounds_per_seat: int
+    max_playbooks_per_seat: int
+    matched_skills: List[str]
+    tool_evidence: List[Dict[str, Any]]
+    extension_telemetry: List[Dict[str, Any]]
     llm_mode: str
     timeline: List[Dict[str, Any]]
     bundle_meta: Dict[str, Any]

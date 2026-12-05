@@ -1,6 +1,6 @@
 """Department 4: Three-perspective risk rating + deterministic line-level provenance verifier."""
 import json
-from typing import List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from app.risk_company.agents.schemas import (
     ClaimRef,
@@ -24,10 +24,21 @@ def verify_provenance(
     perspectives: Optional[List[PerspectiveAssessment]] = None,
     briefs: Optional[List[SpecialistReport]] = None,
     debate: Optional[DebateTranscript] = None,
+    tool_evidence: Optional[List[Dict[str, Any]]] = None,
 ) -> List[ProvenanceIssue]:
-    """Verify non-empty claims, valid metric/doc anchors across all sections, and matching numbers."""
+    """Verify non-empty claims, valid metric/doc/tool anchors across all sections, and matching numbers."""
     valid_doc_ids: Set[str] = {e.doc_id for e in (bundle.events + bundle.macro_events)}
-    valid_metric_ids: Set[str] = set(snapshot.metrics.keys())
+    tool_metrics: Dict[str, float] = {}
+    for tev in (tool_evidence or []):
+        doc_id = str(tev.get("doc_id") or "").strip()
+        if not doc_id:
+            continue
+        valid_doc_ids.add(doc_id)
+        for mk, mv in (tev.get("metrics") or {}).items():
+            if mv is not None:
+                tool_metrics[f"{doc_id}.{mk}"] = float(mv)
+
+    valid_metric_ids: Set[str] = set(snapshot.metrics.keys()) | set(tool_metrics.keys())
     issues: List[ProvenanceIssue] = []
 
     if snapshot.sample_days == 0:
@@ -71,22 +82,26 @@ def verify_provenance(
 
         for mid, cited_val in claim.cited_values.items():
             metric = snapshot.metrics.get(mid)
-            if metric is None or metric.value is None:
+            if metric is not None and metric.value is not None:
+                actual_val = metric.value
+            elif mid in tool_metrics:
+                actual_val = tool_metrics[mid]
+            else:
                 issues.append(
                     ProvenanceIssue(
                         claim_text=claim.text,
                         bad_ref=mid,
-                        reason=f"引用的数值指标 '{mid}' 在快照中不存在或不可用",
+                        reason=f"引用的数值指标 '{mid}' 在快照或工具证据中不存在或不可用",
                     )
                 )
                 continue
-            tol = max(0.05, 0.02 * abs(metric.value))
-            if abs(cited_val - metric.value) > tol:
+            tol = max(0.05, 0.02 * abs(actual_val))
+            if abs(cited_val - actual_val) > tol:
                 issues.append(
                     ProvenanceIssue(
                         claim_text=claim.text,
                         bad_ref=mid,
-                        reason=f"数值不一致：{mid} 报告引用 {cited_val}，快照实际为 {metric.value}",
+                        reason=f"数值不一致：{mid} 报告引用 {cited_val}，实际基准为 {actual_val}",
                     )
                 )
 
@@ -113,6 +128,95 @@ def verify_provenance(
     return issues
 
 
+def degrade_to_quant_only(
+    snapshot: QuantSnapshot,
+    rules: RuleEvaluationResult,
+    issues: List[ProvenanceIssue],
+    raw_draft: Optional[RiskAssessmentDraft] = None,
+) -> RiskAssessmentResult:
+    """Quarantine unverified AI output and fall back strictly to deterministic quant+rule wording."""
+    mdd = snapshot.get_value("Q-GEN-MDD")
+    es95 = snapshot.get_value("Q-GEN-ES95")
+    mdd_str = f"{mdd}%" if mdd is not None else "暂无"
+    es95_str = f"{es95}%" if es95 is not None else "暂无"
+
+    if snapshot.sample_days == 0:
+        det_summary = f"标的 {snapshot.symbol} 缺少有效日线行情数据，强制高风险拦截。"
+        base_rating = RiskRating.HIGH_RED
+    elif rules.forced_high_red:
+        base_rating = RiskRating.HIGH_RED
+        det_summary = f"触发硬风控否决红线（{rules.red_vetoes[0].message}），综合评级强制红灯。"
+    elif rules.yellow_alerts:
+        base_rating = RiskRating.MEDIUM_YELLOW
+        det_summary = f"存在 {len(rules.yellow_alerts)} 项警戒信号（{rules.yellow_alerts[0].message}），历史最大回撤 {mdd_str} / 95% ES {es95_str}。"
+    else:
+        base_rating = RiskRating.LOW_GREEN
+        det_summary = f"未触发硬红黄线，历史最大回撤 {mdd_str} / 95% ES {es95_str}。"
+
+    exec_summary = f"[⚠️ 溯源未通过] [已强降级纯量化口径] {det_summary}"
+    if rules.forced_high_red:
+        exec_summary = f"[硬红线强制拦截] {exec_summary}"
+
+    verified_claims: List[ClaimRef] = []
+    if "Q-GEN-MDD" in snapshot.metrics and mdd is not None:
+        verified_claims.append(
+            ClaimRef(
+                text=f"确定性量化快照记录历史最大回撤 {mdd}%",
+                evidence_refs=["Q-GEN-MDD"],
+                cited_values={"Q-GEN-MDD": mdd},
+            )
+        )
+
+    safe_refs = [c.evidence_refs[0] for c in verified_claims] or (
+        [k for k, m in snapshot.metrics.items() if m.value is not None][:1]
+    )
+    perspectives = [
+        PerspectiveAssessment(
+            perspective="conservative",
+            rating=RiskRating.HIGH_RED if rules.forced_high_red else (RiskRating.MEDIUM_YELLOW if rules.yellow_alerts else RiskRating.LOW_GREEN),
+            tolerance_note="溯源降级：纯量化与硬规则基线",
+            rationale=det_summary,
+            evidence_refs=safe_refs,
+        ),
+        PerspectiveAssessment(
+            perspective="neutral",
+            rating=base_rating,
+            tolerance_note="溯源降级：纯量化与硬规则基线",
+            rationale=det_summary,
+            evidence_refs=safe_refs,
+        ),
+        PerspectiveAssessment(
+            perspective="aggressive",
+            rating=RiskRating.HIGH_RED if rules.forced_high_red else (RiskRating.LOW_GREEN if not rules.yellow_alerts else RiskRating.MEDIUM_YELLOW),
+            tolerance_note="溯源降级：纯量化与硬规则基线",
+            rationale=det_summary,
+            evidence_refs=safe_refs,
+        ),
+    ]
+
+    quarantined = None
+    if raw_draft is not None:
+        quarantined = json.dumps(
+            {
+                "executive_summary": raw_draft.executive_summary,
+                "claims": [c.model_dump(mode="json") for c in raw_draft.claims],
+            },
+            ensure_ascii=False,
+        )
+
+    return RiskAssessmentResult(
+        final_rating=base_rating,
+        forced_high_red=rules.forced_high_red,
+        perspectives=perspectives,
+        executive_summary=exec_summary,
+        claims=verified_claims,
+        provenance_passed=False,
+        provenance_issues=issues,
+        regenerated=True,
+        quarantined_raw_output=quarantined,
+    )
+
+
 def _aggregate_ratings(perspectives: List[PerspectiveAssessment], forced_high_red: bool) -> RiskRating:
     if forced_high_red:
         return RiskRating.HIGH_RED
@@ -126,6 +230,46 @@ def _aggregate_ratings(perspectives: List[PerspectiveAssessment], forced_high_re
     return RiskRating.LOW_GREEN
 
 
+def _merge_split_drafts(cons_draft: RiskAssessmentDraft, na_draft: RiskAssessmentDraft) -> RiskAssessmentDraft:
+    """Merge independent Conservative red-team draft with Neutral+Aggressive draft."""
+    chosen: Dict[str, PerspectiveAssessment] = {}
+    for p in cons_draft.perspectives:
+        if p.perspective.lower() == "conservative" and "conservative" not in chosen:
+            chosen["conservative"] = p
+    if "conservative" not in chosen and cons_draft.perspectives:
+        chosen["conservative"] = cons_draft.perspectives[0]
+
+    for p in na_draft.perspectives:
+        key = p.perspective.lower()
+        if key in {"neutral", "aggressive"} and key not in chosen:
+            chosen[key] = p
+    for p in na_draft.perspectives + cons_draft.perspectives:
+        key = p.perspective.lower()
+        if key not in chosen:
+            chosen[key] = p
+
+    ordered_perspectives = [chosen[k] for k in ("conservative", "neutral", "aggressive") if k in chosen]
+    for k, v in chosen.items():
+        if k not in {"conservative", "neutral", "aggressive"}:
+            ordered_perspectives.append(v)
+
+    merged_claims: List[ClaimRef] = []
+    seen_claims = set()
+    for c in list(cons_draft.claims) + list(na_draft.claims):
+        sig = (c.text, tuple(c.evidence_refs))
+        if sig not in seen_claims:
+            seen_claims.add(sig)
+            merged_claims.append(c)
+
+    c_sum = (cons_draft.executive_summary or "").strip()
+    na_sum = (na_draft.executive_summary or "").strip()
+    if c_sum and na_sum and c_sum != na_sum:
+        summary = f"[红队风控] {c_sum} | [综合评估] {na_sum}"
+    else:
+        summary = c_sum or na_sum
+    return RiskAssessmentDraft(perspectives=ordered_perspectives, executive_summary=summary, claims=merged_claims)
+
+
 async def run_risk_and_provenance(
     snapshot: QuantSnapshot,
     bundle: MarketDataBundle,
@@ -134,14 +278,18 @@ async def run_risk_and_provenance(
     rules: RuleEvaluationResult,
     horizon: HorizonTag,
     router: LLMRouter,
+    historical_lessons: Optional[List[Dict[str, Any]]] = None,
+    tool_evidence: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[RiskAssessmentResult, str]:
-    """Run 3-perspective risk grading, verify provenance across all sections, and enforce hard vetoes."""
+    """Run Dept 4 split risk synthesis (Conservative red-team vs Neutral+Aggressive) + provenance gate."""
+    import asyncio
+
     valid_metrics = [k for k, m in snapshot.metrics.items() if m.value is not None]
     anchor_id = valid_metrics[0] if valid_metrics else None
     mdd = snapshot.get_value("Q-GEN-MDD")
     es95 = snapshot.get_value("Q-GEN-ES95")
 
-    def fallback() -> RiskAssessmentDraft:
+    def _base_draft(only_perspectives: set[str]) -> RiskAssessmentDraft:
         if snapshot.sample_days == 0:
             summary = f"标的 {bundle.symbol} 缺少有效日线行情数据，强制高风险拦截。"
             base_rating = RiskRating.HIGH_RED
@@ -164,7 +312,7 @@ async def run_risk_and_provenance(
         if not refs and anchor_id:
             refs = [anchor_id]
 
-        perspectives = [
+        all_perspectives = [
             PerspectiveAssessment(
                 perspective="conservative",
                 rating=RiskRating.HIGH_RED if rules.forced_high_red else (RiskRating.MEDIUM_YELLOW if rules.yellow_alerts else RiskRating.LOW_GREEN),
@@ -196,31 +344,89 @@ async def run_risk_and_provenance(
                     cited_values={"Q-GEN-MDD": mdd},
                 )
             )
-        return RiskAssessmentDraft(perspectives=perspectives, executive_summary=summary, claims=claims)
+        return RiskAssessmentDraft(
+            perspectives=[p for p in all_perspectives if p.perspective in only_perspectives],
+            executive_summary=summary,
+            claims=claims,
+        )
 
-    sys_prompt = (
-        "你是第 4 部门【独立风控与溯源质检部】。请分别站在 保守(conservative)、中性(neutral)、激进(aggressive) 三个风控视角评估，"
-        "并输出 executive_summary 与非空的 claims 列表（每条 claim 必须包含合法 evidence_refs，涉及具体数值时必须填入 cited_values 映射）。"
-        "严禁编造不存在的指标 ID 或数字。"
+    def conservative_fallback() -> RiskAssessmentDraft:
+        return _base_draft({"conservative"})
+
+    def neutral_aggr_fallback() -> RiskAssessmentDraft:
+        return _base_draft({"neutral", "aggressive"})
+
+    lesson_hint = ""
+    if historical_lessons:
+        lesson_hint = "\n【历史误判警示】必须对照以下历史复盘教训核查是否存在同类盲区：" + "；".join(
+            str(l.get("lesson_text", ""))[:120] for l in historical_lessons[:3]
+        )
+
+    tool_ref_rule = (
+        "若 cited_values 引用工具证据的数值，键名必须使用 'doc_id.指标名'（见 valid_tool_metric_keys），严禁仅写 doc_id 本身；每条 claim 请简明扼要（3-5条即可）。"
     )
-    payload = {
+    cons_sys_prompt = (
+        "你是第 4 部门【红队独立风控评审 (Conservative)】。"
+        "你只关注极端下行风险、尾部亏损、流动性枯竭与规则漏洞，禁止与进攻视角折中妥协。"
+        f"请输出 perspectives=[conservative]、executive_summary 与非空 claims（每条必须附合法 evidence_refs 与 cited_values）。{tool_ref_rule}"
+        f"{lesson_hint}"
+    )
+    na_sys_prompt = (
+        "你是第 4 部门【收益风险平衡与进取评估 (Neutral & Aggressive)】。"
+        "请分别从 中性(neutral) 与 进取(aggressive) 两个视角综合评估赔率与缓冲，严禁编造不存在的指标 ID 或数字。"
+        f"请输出 perspectives=[neutral, aggressive]、executive_summary 与非空 claims。{tool_ref_rule}"
+        f"{lesson_hint}"
+    )
+    payload: Dict[str, Any] = {
         "symbol": snapshot.symbol,
         "horizon": horizon.value,
         "forced_high_red": rules.forced_high_red,
         "rules": rules.model_dump(),
         "quant_metrics": {k: v.model_dump() for k, v in snapshot.metrics.items()},
-        "valid_doc_ids": [e.doc_id for e in (bundle.events + bundle.macro_events)],
+        "valid_doc_ids": [e.doc_id for e in (bundle.events + bundle.macro_events)] + [str(t.get("doc_id")) for t in (tool_evidence or []) if t.get("doc_id")],
+        "valid_tool_metric_keys": [
+            f"{t['doc_id']}.{mk}"
+            for t in (tool_evidence or [])
+            if t.get("doc_id")
+            for mk in (t.get("metrics") or {})
+        ],
         "debate": debate.model_dump(),
         "briefs": [b.model_dump() for b in briefs],
     }
+    if tool_evidence:
+        payload["tool_evidence"] = tool_evidence
+    if historical_lessons:
+        payload["historical_lessons"] = historical_lessons[:3]
 
-    draft, mode = await router.generate_structured(
-        tier=ModelTier.REASONING,
-        system_prompt=sys_prompt,
-        user_prompt=json.dumps(payload, ensure_ascii=False),
-        schema_cls=RiskAssessmentDraft,
-        fallback_fn=fallback,
-    )
+    async def _run_pair(fix_note: str = "", issues_dump: Optional[List[Dict[str, Any]]] = None):
+        user_obj = {**payload, "provenance_fix_required": issues_dump} if issues_dump is not None else payload
+        u_txt = json.dumps(user_obj, ensure_ascii=False)
+        (c_draft, m1), (na_draft, m2) = await asyncio.gather(
+            router.generate_structured(
+                tier=ModelTier.REASONING,
+                system_prompt=cons_sys_prompt + fix_note,
+                user_prompt=u_txt,
+                schema_cls=RiskAssessmentDraft,
+                fallback_fn=conservative_fallback,
+            ),
+            router.generate_structured(
+                tier=ModelTier.REASONING,
+                system_prompt=na_sys_prompt + fix_note,
+                user_prompt=u_txt,
+                schema_cls=RiskAssessmentDraft,
+                fallback_fn=neutral_aggr_fallback,
+            ),
+        )
+        modes = {m1, m2}
+        if modes == {"LIVE"}:
+            merged_mode = "LIVE"
+        elif "LIVE" in modes:
+            merged_mode = "PARTIAL_FALLBACK"
+        else:
+            merged_mode = "RULE_BASED_FALLBACK"
+        return _merge_split_drafts(c_draft, na_draft), merged_mode
+
+    draft, mode = await _run_pair()
 
     issues = verify_provenance(
         draft.claims,
@@ -229,23 +435,14 @@ async def run_risk_and_provenance(
         perspectives=draft.perspectives,
         briefs=briefs,
         debate=debate,
+        tool_evidence=tool_evidence,
     )
     regenerated = False
     if issues and snapshot.sample_days > 0:
         regenerated = True
-        retry_prompt = json.dumps(
-            {
-                **payload,
-                "provenance_fix_required": [i.model_dump() for i in issues],
-            },
-            ensure_ascii=False,
-        )
-        draft, mode = await router.generate_structured(
-            tier=ModelTier.REASONING,
-            system_prompt=sys_prompt + "\n上一次生成存在溯源错误，请严格修正为合法引用并保证 claims 非空。",
-            user_prompt=retry_prompt,
-            schema_cls=RiskAssessmentDraft,
-            fallback_fn=fallback,
+        draft, mode = await _run_pair(
+            fix_note="\n上一次生成存在溯源错误，请严格修正为合法引用并保证 claims 非空。",
+            issues_dump=[i.model_dump() for i in issues],
         )
         issues = verify_provenance(
             draft.claims,
@@ -254,9 +451,13 @@ async def run_risk_and_provenance(
             perspectives=draft.perspectives,
             briefs=briefs,
             debate=debate,
+            tool_evidence=tool_evidence,
         )
 
     provenance_passed = len(issues) == 0
+    if not provenance_passed and regenerated:
+        return degrade_to_quant_only(snapshot, rules, issues, raw_draft=draft), "PROVENANCE_DEGRADED"
+
     exec_summary = draft.executive_summary
     if not provenance_passed and "[⚠️ 溯源未通过]" not in exec_summary:
         exec_summary = f"[⚠️ 溯源未通过] {exec_summary}"

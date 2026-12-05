@@ -1,20 +1,40 @@
 /** API client for Solo AI Risk Desk (/api/v1/risk). */
 
 const BASE = '/api/v1/risk';
+const UNSAFE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+function getCookie(name) {
+  const prefix = `${name}=`;
+  const parts = document.cookie ? document.cookie.split(';') : [];
+  for (const part of parts) {
+    const trimmed = part.trim();
+    if (trimmed.startsWith(prefix)) {
+      return decodeURIComponent(trimmed.slice(prefix.length));
+    }
+  }
+  return '';
+}
 
 export async function apiFetch(path, options = {}) {
+  const method = String(options.method || 'GET').toUpperCase();
+  const extraHeaders = {};
+  if (UNSAFE_METHODS.has(method)) {
+    const csrf = getCookie('solo_risk_csrf');
+    if (csrf) extraHeaders['X-CSRF-Token'] = csrf;
+  }
   const resp = await fetch(`${BASE}${path}`, {
     credentials: 'same-origin',
     ...options,
     headers: {
       'Content-Type': 'application/json',
+      ...extraHeaders,
       ...(options.headers || {}),
     },
   });
 
-  if (resp.status === 401) {
-    window.dispatchEvent(new CustomEvent('risk-auth-required'));
-    throw new Error('需要登录总控台');
+  if (resp.status === 401 || resp.status === 403) {
+    if (resp.status === 401) window.dispatchEvent(new CustomEvent('risk-auth-required'));
+    throw new Error(resp.status === 401 ? '需要登录总控台' : 'CSRF 或权限校验失败，请重新登录');
   }
   if (!resp.ok) {
     let msg = `请求失败 (${resp.status})`;
@@ -52,19 +72,31 @@ export const RiskApi = {
 
   getPendingCards: () => apiFetch('/cards/pending'),
   getCard: (cardId) => apiFetch(`/cards/${encodeURIComponent(cardId)}`),
-  submitDecision: (cardId, decision, notes) =>
+  submitDecision: (cardId, decision, notes, extra = {}) =>
     apiFetch(`/cards/${encodeURIComponent(cardId)}/decision`, {
       method: 'POST',
-      body: JSON.stringify({ decision, notes }),
+      body: JSON.stringify({
+        decision,
+        notes,
+        ...(extra.override_reason_code ? { override_reason_code: extra.override_reason_code } : {}),
+        ...(extra.invalidation_plan ? { invalidation_plan: extra.invalidation_plan } : {}),
+        ...(extra.position_size_pct !== undefined && extra.position_size_pct !== null && extra.position_size_pct !== ''
+          ? { position_size_pct: Number(extra.position_size_pct) }
+          : {}),
+      }),
     }),
 
   getArchive: () => apiFetch('/archive'),
   runBacktest: (payload = {}) => apiFetch('/backtest/run', { method: 'POST', body: JSON.stringify(payload) }),
   getLatestBacktest: () => apiFetch('/backtest/latest'),
+  getLessons: () => apiFetch('/lessons'),
   applyCalibration: (id) => apiFetch(`/backtest/${id}/apply`, { method: 'POST' }),
 
   getRules: () => apiFetch('/rules'),
   updateRules: (payload) => apiFetch('/rules', { method: 'PUT', body: JSON.stringify(payload) }),
+  getRegistry: () => apiFetch('/registry'),
+  updateExtensionsConfig: (payload) => apiFetch('/config/extensions', { method: 'PUT', body: JSON.stringify(payload) }),
+  reloadSkills: () => apiFetch('/skills/reload', { method: 'POST' }),
 
   getSystemStatus: () => apiFetch('/system/status'),
   getSystemLogs: ({ limit = 200, level = 'ALL', q = '' } = {}) => {

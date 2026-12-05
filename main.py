@@ -3,6 +3,7 @@ Main FastAPI application for Solo AI Risk Desk (and optional legacy routes).
 """
 import asyncio
 import logging
+import os
 from contextlib import asynccontextmanager
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
@@ -55,6 +56,27 @@ def _bootstrap_defaults() -> None:
             db.commit()
 
 
+def _acquire_single_worker_lock(logs_dir: str):
+    """Acquire non-blocking advisory lock so APScheduler/in-memory semaphores never run in duplicate workers."""
+    if os.name == "nt":
+        return None
+    try:
+        import fcntl
+
+        lock_path = Path(logs_dir) / ".solo_desk_worker.lock"
+        fp = open(lock_path, "w", encoding="utf-8")
+        fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fp.write(str(os.getpid()))
+        fp.flush()
+        return fp
+    except BlockingIOError:
+        logger.error("检测到多 Worker 并发启动！APScheduler 与单卡信号量仅允许 --workers 1，当前进程将跳过重复调度器。")
+        return False
+    except Exception as exc:
+        logger.warning("单 Worker 进程锁初始化异常（忽略并继续）: %s", exc)
+        return None
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan manager."""
@@ -97,7 +119,8 @@ async def lifespan(app: FastAPI):
     resume_task = asyncio.create_task(_bg_resume())
 
     scheduler = None
-    if settings.enable_scheduler:
+    worker_lock = _acquire_single_worker_lock(settings.logs_dir)
+    if settings.enable_scheduler and worker_lock is not False:
         sf = getattr(app.state, "risk_session_factory", None) or SessionLocal
         r_hour, r_min = settings.radar_cron_hour, settings.radar_cron_minute
         with sf() as db:
@@ -115,6 +138,11 @@ async def lifespan(app: FastAPI):
         resume_task.cancel()
     if scheduler is not None:
         scheduler.stop()
+    if worker_lock and worker_lock is not False:
+        try:
+            worker_lock.close()
+        except Exception:
+            pass
     logger.info("Shutting down Solo AI Risk Desk...")
 
 
@@ -125,18 +153,20 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+_allowed_origins = settings.allowed_origins_list
+_allow_credentials = bool(_allowed_origins) and "*" not in _allowed_origins
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=_allowed_origins or ["http://localhost:8080", "http://127.0.0.1:8080"],
+    allow_credentials=_allow_credentials,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "X-CSRF-Token", "X-Ingest-Token", "Authorization"],
 )
 
 if not settings.debug:
     app.add_middleware(
         TrustedHostMiddleware,
-        allowed_hosts=["*"],
+        allowed_hosts=settings.allowed_hosts_list or ["localhost", "127.0.0.1", "testserver"],
     )
 
 
@@ -169,19 +199,20 @@ app.include_router(
     tags=["risk-desk"],
 )
 
-# Optionally mount legacy gold-news routes when legacy NLP packages are installed
+# Optionally mount legacy gold-news routes only when explicitly enabled
 _legacy_mounted = False
-try:
-    from app.api.routes import router as legacy_router
+if settings.enable_legacy_routes:
+    try:
+        from app.api.routes import router as legacy_router
 
-    app.include_router(
-        legacy_router,
-        prefix=f"/api/{settings.api_version}",
-        tags=["legacy"],
-    )
-    _legacy_mounted = True
-except ImportError as exc:
-    logger.info(f"Legacy routes skipped (missing optional dependencies): {exc}")
+        app.include_router(
+            legacy_router,
+            prefix=f"/api/{settings.api_version}",
+            tags=["legacy"],
+        )
+        _legacy_mounted = True
+    except ImportError as exc:
+        logger.warning(f"Legacy routes skipped (missing optional dependencies): {exc}")
 
 if not _legacy_mounted:
     @app.get(f"/api/{settings.api_version}/health")

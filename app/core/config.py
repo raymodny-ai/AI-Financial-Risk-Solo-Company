@@ -22,6 +22,11 @@ class Settings(BaseSettings):
     # Single-user security (for 24h NAS deployment)
     desk_password: str = ""
     ingest_token: str = ""
+    dev_allow_no_auth: bool = False
+    allowed_origins: str = "http://localhost:8080,http://127.0.0.1:8080,http://localhost:5173"
+    allowed_hosts: str = "localhost,127.0.0.1,testserver"
+    secure_cookies: bool = False
+    enable_legacy_routes: bool = False
 
     # LLM tiered routing (open-ai compatible / gemini / none for offline fallback)
     llm_provider: str = "none"
@@ -108,6 +113,14 @@ class Settings(BaseSettings):
         case_sensitive=False,
         extra="ignore",
     )
+
+    @property
+    def allowed_origins_list(self) -> List[str]:
+        return [o.strip() for o in self.allowed_origins.split(",") if o.strip()]
+
+    @property
+    def allowed_hosts_list(self) -> List[str]:
+        return [h.strip() for h in self.allowed_hosts.split(",") if h.strip()]
 
 
 # Global settings instance

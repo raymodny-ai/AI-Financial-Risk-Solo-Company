@@ -31,6 +31,10 @@ export async function renderRadarView(container, { onNavigateDeepDive = null, on
           <option value="SWING">[波段] 短周期标签</option>
         </select>
         <input id="w-name" class="input" placeholder="备注名称（可选）" style="width:180px;" />
+        <label class="muted" style="display:inline-flex;align-items:center;gap:4px;font-size:0.85rem;">
+          <input id="w-holding" type="checkbox" /> 已持仓
+        </label>
+        <input id="w-weight" class="input" type="number" step="0.1" min="0" max="100" placeholder="仓位%" style="width:90px;" />
         <button type="submit" class="btn btn-secondary">+ 加入观察池</button>
       </form>
       <p id="radar-status-msg" class="muted"></p>
@@ -42,6 +46,7 @@ export async function renderRadarView(container, { onNavigateDeepDive = null, on
           <tr>
             <th>标的</th>
             <th>类别</th>
+            <th>持仓标记</th>
             <th>周期标签</th>
             <th>雷达状态</th>
             <th>数据新鲜度</th>
@@ -59,7 +64,7 @@ export async function renderRadarView(container, { onNavigateDeepDive = null, on
   const tbody = container.querySelector('#radar-tbody');
 
   if (items.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="8" class="muted">观察池为空，请先添加标的。</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="9" class="muted">观察池为空，请先添加标的。</td></tr>';
   } else {
     tbody.innerHTML = items
       .map((item) => {
@@ -77,11 +82,16 @@ export async function renderRadarView(container, { onNavigateDeepDive = null, on
           ? `<div class="muted" style="font-size:0.74rem;margin-top:3px;">红线 ${esc(s.red_count || 0)} · 警戒 ${esc(s.yellow_count || 0)}</div>`
           : '';
         const nextTag = item.horizon_tag === 'ALLOCATION' ? 'SWING' : 'ALLOCATION';
+        const weightTag = item.target_weight !== null && item.target_weight !== undefined ? ` (${esc(item.target_weight)}%)` : '';
+        const holdingBtn = item.is_holding
+          ? `<button class="btn btn-secondary btn-sm" data-toggle-holding="${esc(item.symbol)}" data-next="false" title="点击取消持仓标记">💼 已持仓${weightTag}</button>`
+          : `<button class="btn btn-ghost btn-sm" data-toggle-holding="${esc(item.symbol)}" data-next="true" title="点击设为已持仓以启用组合相关性预警">👁 观察中</button>`;
 
         return `
           <tr>
             <td><strong>${esc(item.symbol)}</strong><div class="muted">${esc(item.display_name)}</div></td>
             <td>${esc(assetLabel(item.asset_class))}</td>
+            <td>${holdingBtn}</td>
             <td>
               <button class="btn btn-ghost btn-sm" data-toggle-tag="${esc(item.symbol)}" data-next="${nextTag}" title="点击切换[配置]/[波段]">
                 ${esc(horizonLabel(item.horizon_tag))} ⇄
@@ -108,8 +118,11 @@ export async function renderRadarView(container, { onNavigateDeepDive = null, on
     const asset_class = container.querySelector('#w-asset').value;
     const horizon_tag = container.querySelector('#w-horizon').value;
     const display_name = container.querySelector('#w-name').value.trim();
+    const is_holding = Boolean(container.querySelector('#w-holding')?.checked);
+    const weightRaw = container.querySelector('#w-weight')?.value.trim();
+    const target_weight = weightRaw ? Number(weightRaw) : null;
     try {
-      await RiskApi.addWatchlist({ symbol, asset_class, horizon_tag, display_name });
+      await RiskApi.addWatchlist({ symbol, asset_class, horizon_tag, display_name, is_holding, target_weight });
       await renderRadarView(container, { onNavigateDeepDive, onRefreshBadge });
     } catch (err) {
       msgEl.textContent = `添加失败: ${err.message}`;
@@ -141,6 +154,14 @@ export async function renderRadarView(container, { onNavigateDeepDive = null, on
   tbody.querySelectorAll('[data-toggle-tag]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       await RiskApi.updateWatchlist(btn.dataset.toggleTag, { horizon_tag: btn.dataset.next });
+      await renderRadarView(container, { onNavigateDeepDive, onRefreshBadge });
+    });
+  });
+
+  tbody.querySelectorAll('[data-toggle-holding]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const nextHolding = btn.dataset.next === 'true';
+      await RiskApi.updateWatchlist(btn.dataset.toggleHolding, { is_holding: nextHolding });
       await renderRadarView(container, { onNavigateDeepDive, onRefreshBadge });
     });
   });

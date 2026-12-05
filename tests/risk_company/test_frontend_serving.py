@@ -34,6 +34,7 @@ def test_root_serves_solo_risk_desk_frontend_html(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "database_url", f"sqlite:///{db_file}")
     monkeypatch.setattr(settings, "enable_scheduler", False)
     monkeypatch.setattr(settings, "desk_password", "")
+    monkeypatch.setattr(settings, "dev_allow_no_auth", True)
 
     fastapi_app.dependency_overrides[get_db] = override_get_db
     fastapi_app.state.risk_session_factory = TestingSession

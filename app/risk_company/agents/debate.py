@@ -1,10 +1,13 @@
-"""Department 3: Bull vs Bear adversarial debate agent."""
+"""Department 3: Two-stage context-isolated Bull vs Bear adversarial debate agent."""
+import asyncio
 import json
-from typing import List, Tuple
+import os
+from typing import Any, Dict, List, Optional, Tuple
 
 from app.risk_company.agents.schemas import (
     DebateRound,
     DebateTranscript,
+    SideArgument,
     SpecialistReport,
 )
 from app.risk_company.data_providers.schemas import HorizonTag
@@ -12,44 +15,158 @@ from app.risk_company.llm.router import LLMRouter, ModelTier
 from app.risk_company.quant.schemas import QuantSnapshot, RuleEvaluationResult
 
 
-async def run_bull_bear_debate(
+def _merge_debate_modes(modes: List[str]) -> str:
+    uniq = set(modes)
+    if uniq == {"LIVE"}:
+        return "LIVE"
+    if "LIVE" in uniq:
+        return "PARTIAL_FALLBACK"
+    return "RULE_BASED_FALLBACK"
+
+
+async def run_bull_advocate(
     snapshot: QuantSnapshot,
     briefs: List[SpecialistReport],
     rules: RuleEvaluationResult,
     horizon: HorizonTag,
     router: LLMRouter,
+    historical_lessons: Optional[List[Dict[str, Any]]] = None,
+    skill_snippets: Optional[List[str]] = None,
+) -> Tuple[SideArgument, str]:
+    """Stage 1 (isolated): Bull analyst searches strictly for safety margins, catalysts, and buffers."""
+    base_refs = [k for k, m in snapshot.metrics.items() if m.value is not None][:4]
+    adv20 = snapshot.get_value("Q-GEN-ADV20")
+    mdd = snapshot.get_value("Q-GEN-MDD")
+
+    def fallback() -> SideArgument:
+        liq_note = f"近20日日均成交额约 ${adv20:,.0f}，" if adv20 is not None else ""
+        mdd_note = f"历史最大回撤 {mdd}% 处于可量化观测范围。" if mdd is not None else "等待更多历史回撤样本以验证安全边际。"
+        return SideArgument(
+            side="BULL",
+            thesis=f"{snapshot.symbol} ({horizon.value}) {liq_note}{mdd_note}",
+            key_evidence_refs=base_refs or ["Q-GEN-VOL20"],
+            invalidation_triggers=["若触发核心硬红线或成交额跌破安全阈，做多逻辑失效"],
+            confidence=0.45 if rules.forced_high_red else 0.65,
+        )
+
+    lesson_hint = ""
+    if historical_lessons:
+        lesson_hint = "\n【历史误判警示】：" + "；".join(str(l.get("lesson_text", ""))[:100] for l in historical_lessons[:3])
+    skill_block = "\n\n【辩论核查技能框架】\n" + "\n\n".join(skill_snippets) if skill_snippets else ""
+
+    sys_prompt = (
+        "你是第 3 部门上下文隔离的【做多研究员】。"
+        "你只能从安全边际、流动性缓冲与潜在上行催化角度立论，严禁编造任何未提供的指标 ID 或数值。"
+        f"{lesson_hint}{skill_block}"
+    )
+    payload: Dict[str, Any] = {
+        "symbol": snapshot.symbol,
+        "horizon": horizon.value,
+        "quant_metrics": {k: v.model_dump() for k, v in snapshot.metrics.items()},
+        "rules": rules.model_dump(),
+        "specialist_briefs": [b.model_dump() for b in briefs],
+    }
+    if historical_lessons:
+        payload["historical_lessons"] = historical_lessons[:3]
+    arg, mode = await router.generate_structured(
+        tier=ModelTier.FAST,
+        system_prompt=sys_prompt,
+        user_prompt=json.dumps(payload, ensure_ascii=False),
+        schema_cls=SideArgument,
+        fallback_fn=fallback,
+    )
+    arg.side = "BULL"
+    return arg, mode
+
+
+async def run_bear_advocate(
+    snapshot: QuantSnapshot,
+    briefs: List[SpecialistReport],
+    rules: RuleEvaluationResult,
+    horizon: HorizonTag,
+    router: LLMRouter,
+    historical_lessons: Optional[List[Dict[str, Any]]] = None,
+    skill_snippets: Optional[List[str]] = None,
+) -> Tuple[SideArgument, str]:
+    """Stage 1 (isolated red-team): Bear analyst hunts exclusively for tail, valuation, and correlation flaws."""
+    base_refs = [k for k, m in snapshot.metrics.items() if m.value is not None][:4]
+    veto_msgs = [v.message for v in rules.red_vetoes]
+    alert_msgs = [a.message for a in rules.yellow_alerts]
+
+    def fallback() -> SideArgument:
+        if veto_msgs:
+            thesis = f"红队看空警示：已触发硬红线（{'；'.join(veto_msgs)}），下行与合规风险显著高于常规阈值。"
+        elif alert_msgs:
+            thesis = f"红队看空警示：存在规则警戒（{'；'.join(alert_msgs)}），尾部及相关性集中风险不容低估。"
+        else:
+            thesis = "红队看空警示：即便暂无规则硬红线，仍须防范跨资产相关性突增与事件跳空。"
+        return SideArgument(
+            side="BEAR",
+            thesis=thesis,
+            key_evidence_refs=base_refs or ["Q-GEN-MDD"],
+            invalidation_triggers=veto_msgs + alert_msgs or ["若流动性恶化且突破 95% ES，风险将加速暴露"],
+            confidence=0.85 if rules.forced_high_red else 0.68,
+        )
+
+    lesson_hint = ""
+    if historical_lessons:
+        lesson_hint = "\n【历史误判警示】：" + "；".join(str(l.get("lesson_text", ""))[:100] for l in historical_lessons[:3])
+    skill_block = "\n\n【辩论核查技能框架】\n" + "\n\n".join(skill_snippets) if skill_snippets else ""
+
+    sys_prompt = (
+        "你是第 3 部门上下文隔离的【红队做空研究员】。"
+        "你必须站在最严苛的排雷视角，专注挖掘流动性错配、估值泡沫、高杠杆与组合相关性集中风险，严禁编造数据。"
+        f"{lesson_hint}{skill_block}"
+    )
+    payload: Dict[str, Any] = {
+        "symbol": snapshot.symbol,
+        "horizon": horizon.value,
+        "quant_metrics": {k: v.model_dump() for k, v in snapshot.metrics.items()},
+        "rules": rules.model_dump(),
+        "specialist_briefs": [b.model_dump() for b in briefs],
+    }
+    if historical_lessons:
+        payload["historical_lessons"] = historical_lessons[:3]
+    arg, mode = await router.generate_structured(
+        tier=ModelTier.FAST,
+        system_prompt=sys_prompt,
+        user_prompt=json.dumps(payload, ensure_ascii=False),
+        schema_cls=SideArgument,
+        fallback_fn=fallback,
+    )
+    arg.side = "BEAR"
+    return arg, mode
+
+
+async def run_debate_moderator(
+    snapshot: QuantSnapshot,
+    rules: RuleEvaluationResult,
+    horizon: HorizonTag,
+    bull_arg: SideArgument,
+    bear_arg: SideArgument,
+    router: LLMRouter,
     rounds: int = 2,
+    historical_lessons: Optional[List[Dict[str, Any]]] = None,
+    skill_snippets: Optional[List[str]] = None,
 ) -> Tuple[DebateTranscript, str]:
-    """Run 1-2 rounds of adversarial Bull vs Bear debate to surface tail & liquidity risks."""
+    """Stage 2 (REASONING): Moderator synthesizes isolated Bull & Bear briefs into structured rounds."""
     clamped_rounds = 1 if rounds <= 1 else 2
 
     def fallback() -> DebateTranscript:
-        base_refs = [k for k, m in snapshot.metrics.items() if m.value is not None][:4]
+        base_refs = list(dict.fromkeys(
+            (bull_arg.key_evidence_refs or [])
+            + (bear_arg.key_evidence_refs or [])
+            + [k for k, m in snapshot.metrics.items() if m.value is not None][:4]
+        ))[:6]
         veto_msgs = [v.message for v in rules.red_vetoes]
         alert_msgs = [a.message for a in rules.yellow_alerts]
-        mdd = snapshot.get_value("Q-GEN-MDD")
         es95 = snapshot.get_value("Q-GEN-ES95")
-        adv20 = snapshot.get_value("Q-GEN-ADV20")
-        mdd_str = f"{mdd}%" if mdd is not None else "暂无有效数据"
         es95_str = f"{es95}%" if es95 is not None else "暂无有效数据"
 
         r1 = DebateRound(
             round_num=1,
-            bull_argument=(
-                f"看多方认为 {snapshot.symbol} 近20日日均成交额约 ${adv20:,.0f}，常规市场环境下可满足个人仓位进出；"
-                if adv20 is not None
-                else f"看多方认为 {snapshot.symbol} 具备独立配置逻辑，"
-            )
-            + (
-                f"历史最大回撤 {mdd_str} 与单日95% ES {es95_str} 属于可观测范围。"
-                if (mdd is not None or es95 is not None)
-                else "但当前尚缺量化历史回撤与尾部亏损数据，需等待日线数据补充后验证。"
-            ),
-            bear_argument=(
-                f"看空排雷方反驳：当前已触发硬红线（{'；'.join(veto_msgs)}），属于结构或合规层面的不可忽视陷阱。"
-                if veto_msgs
-                else f"看空排雷方反驳：即使未触发硬否决，仍存在警戒信号（{'；'.join(alert_msgs) if alert_msgs else '尾部相关性突变风险'}），入场安全边际需再打折扣。"
-            ),
+            bull_argument=f"看多立论(信心 {bull_arg.confidence:.0%})：{bull_arg.thesis}",
+            bear_argument=f"看空质询(信心 {bear_arg.confidence:.0%})：{bear_arg.thesis}",
             evidence_refs=base_refs,
         )
         round_list = [r1]
@@ -57,17 +174,17 @@ async def run_bull_bear_debate(
             round_list.append(
                 DebateRound(
                     round_num=2,
-                    bull_argument=f"第二轮辩护：在 {horizon.value} 周期下，若严守仓位与分批节奏，可部分缓冲短期波动。",
-                    bear_argument="第二轮质询：一旦出现跨资产流动性收紧或事件窗口跳空，估值缓冲将迅速失效，必须明确止损/弃买红线。",
+                    bull_argument=f"第二轮收敛({horizon.value})：若严守失效触发器（{'；'.join(bull_arg.invalidation_triggers[:2]) or '预设止损'}），仍可控制单一仓位敞口。",
+                    bear_argument=f"第二轮反驳：须重点验证红队触发条件（{'；'.join(bear_arg.invalidation_triggers[:2]) or '尾部相关性飙升'}），防止安全边际在波动放大期快速坍塌。",
                     evidence_refs=base_refs,
                 )
             )
         divergences = (
-            [f"核心分歧：多方看重流动性与配置逻辑，空方紧盯硬红线（{veto_msgs[0]}）"]
+            [f"核心分歧：多方强调配置安全边际，空方紧盯硬红线（{veto_msgs[0]}）"]
             if veto_msgs
-            else ["核心分歧：当前价格偏离与潜在尾部回撤是否已充分计价。"]
+            else ["核心分歧：当前缓冲空间与相关性/尾部亏损风险的权重分配。"]
         )
-        triggers = veto_msgs + alert_msgs
+        triggers = list(dict.fromkeys(veto_msgs + alert_msgs + bear_arg.invalidation_triggers))
         if not triggers:
             triggers = [f"若单日跌幅突破 95% ES ({es95_str}) 且成交量萎缩，立即停止介入。"]
         return DebateTranscript(
@@ -77,10 +194,15 @@ async def run_bull_bear_debate(
             evidence_refs=base_refs,
         )
 
+    lesson_hint = ""
+    if historical_lessons:
+        lesson_hint = "\n【历史误判警示】：" + "；".join(str(l.get("lesson_text", ""))[:100] for l in historical_lessons[:3])
+    skill_block = "\n\n【辩论核查技能框架】\n" + "\n\n".join(skill_snippets) if skill_snippets else ""
+
     sys_prompt = (
-        f"你是第 3 部门【多空对抗辩论主持】。请围绕同一个 QuantSnapshot 与第 2 部门简报，"
-        f"生成严格 {clamped_rounds} 轮看多与看空深度交锋。重点挖掘尾部风险、流动性踩踏触发点与假设漏洞。"
-        "所有 evidence_refs 必须严格引用已有指标 ID 或 doc_id。"
+        f"你是第 3 部门【多空对抗辩论主持】。双方研究员已彼此隔离完成独立立论，请围绕 QuantSnapshot 与双边立论，"
+        f"裁决并生成严格 {clamped_rounds} 轮实质性交锋。重点提炼不可调和的核心分歧与下行止损触发器。"
+        f"所有 evidence_refs 必须严格引用已有指标 ID 或 doc_id。{lesson_hint}{skill_block}"
     )
     user_prompt = json.dumps(
         {
@@ -88,7 +210,8 @@ async def run_bull_bear_debate(
             "horizon": horizon.value,
             "quant_metrics": {k: v.model_dump() for k, v in snapshot.metrics.items()},
             "rules": rules.model_dump(),
-            "specialist_briefs": [b.model_dump() for b in briefs],
+            "bull_argument": bull_arg.model_dump(),
+            "bear_argument": bear_arg.model_dump(),
             "required_rounds": clamped_rounds,
         },
         ensure_ascii=False,
@@ -103,3 +226,54 @@ async def run_bull_bear_debate(
     if not transcript.rounds:
         return fallback(), "RULE_BASED_FALLBACK"
     return transcript, mode
+
+
+async def run_bull_bear_debate(
+    snapshot: QuantSnapshot,
+    briefs: List[SpecialistReport],
+    rules: RuleEvaluationResult,
+    horizon: HorizonTag,
+    router: LLMRouter,
+    rounds: int = 2,
+    historical_lessons: Optional[List[Dict[str, Any]]] = None,
+    max_playbooks: int = 2,
+) -> Tuple[DebateTranscript, str]:
+    """Run Stage 1 parallel isolated advocates (FAST) then Stage 2 moderator synthesis (REASONING)."""
+    skill_snippets: List[str] = []
+    try:
+        from app.risk_company.skills.loader import SKILL_LOADER
+
+        active_rules = [t.rule_id for t in (rules.red_vetoes + rules.yellow_alerts)]
+        matched = SKILL_LOADER.match_playbooks(
+            department="debate",
+            asset_class=snapshot.asset_class.value,
+            active_rule_ids=active_rules,
+            max_count=max_playbooks,
+        )
+        skill_snippets = [m.rendered_snippet for m in matched]
+    except ImportError:
+        pass
+
+    bull_router = router.for_provider(os.getenv("DEBATE_BULL_PROVIDER"))
+    bear_router = router.for_provider(os.getenv("DEBATE_BEAR_PROVIDER"))
+
+    (bull_arg, bull_mode), (bear_arg, bear_mode) = await asyncio.gather(
+        run_bull_advocate(
+            snapshot, briefs, rules, horizon, bull_router, historical_lessons=historical_lessons, skill_snippets=skill_snippets
+        ),
+        run_bear_advocate(
+            snapshot, briefs, rules, horizon, bear_router, historical_lessons=historical_lessons, skill_snippets=skill_snippets
+        ),
+    )
+    transcript, mod_mode = await run_debate_moderator(
+        snapshot,
+        rules,
+        horizon,
+        bull_arg,
+        bear_arg,
+        router,
+        rounds=rounds,
+        historical_lessons=historical_lessons,
+        skill_snippets=skill_snippets,
+    )
+    return transcript, _merge_debate_modes([bull_mode, bear_mode, mod_mode])

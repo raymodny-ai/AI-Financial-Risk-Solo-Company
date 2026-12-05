@@ -4,11 +4,17 @@ import { decisionLabel, esc, horizonLabel, ratingBadge } from '../utils.js';
 import { renderRiskCardDetail } from './inbox.js';
 
 export async function renderArchiveView(container) {
-  const [archRes, btRes] = await Promise.all([RiskApi.getArchive(), RiskApi.getLatestBacktest()]);
+  const [archRes, btRes, lessonsRes] = await Promise.all([
+    RiskApi.getArchive(),
+    RiskApi.getLatestBacktest(),
+    RiskApi.getLessons().catch(() => ({ lessons: [] })),
+  ]);
   const items = archRes.items || [];
   const bt = btRes.backtest;
+  const lessons = lessonsRes.lessons || [];
 
   const pct = (v) => (v !== null && v !== undefined ? `${(v * 100).toFixed(1)}%` : '--');
+  const reasonStats = bt && bt.override_stats_by_reason ? Object.entries(bt.override_stats_by_reason) : [];
 
   container.innerHTML = `
     <div class="card">
@@ -29,8 +35,24 @@ export async function renderArchiveView(container) {
               <div class="metric-tile"><div class="m-label">已到期结算 / 未成熟队列</div><div class="m-val">${esc(bt.matured_count)} / ${esc(bt.pending_count)}</div></div>
               <div class="metric-tile"><div class="m-label">AI 红灯命中率</div><div class="m-val">${pct(bt.ai_red_hit_rate)}</div></div>
               <div class="metric-tile"><div class="m-label">AI 绿灯漏报率</div><div class="m-val">${pct(bt.ai_green_miss_rate)}</div></div>
+              <div class="metric-tile"><div class="m-label">黄灯风险兑现率</div><div class="m-val">${pct(bt.yellow_realized_rate)}</div></div>
               <div class="metric-tile"><div class="m-label">人工覆写胜率</div><div class="m-val">${pct(bt.human_override_win_rate)}</div></div>
             </div>
+            ${
+              reasonStats.length > 0
+                ? `<div style="margin:12px 0;">
+                    <strong style="font-size:0.86rem;">创始人覆写归因胜率统计：</strong>
+                    <table class="data-table" style="margin-top:6px;">
+                      <thead><tr><th>归因标签</th><th>覆写次数</th><th>胜出次数</th><th>归因胜率</th></tr></thead>
+                      <tbody>
+                        ${reasonStats
+                          .map(([code, st]) => `<tr><td><code>${esc(code)}</code></td><td>${esc(st.total)}</td><td>${esc(st.wins)}</td><td>${pct(st.win_rate)}</td></tr>`)
+                          .join('')}
+                      </tbody>
+                    </table>
+                  </div>`
+                : ''
+            }
             ${
               (bt.calibration_suggestions || []).length > 0
                 ? `<div class="alert-box alert-yellow">
@@ -51,6 +73,23 @@ export async function renderArchiveView(container) {
             : '<p class="muted">尚未运行过周度复盘。</p>'
         }
       </div>
+    </div>
+
+    <div class="card">
+      <h3 style="margin-bottom:10px;">🧠 组织记忆 · 事后复盘教训（自动注入第 2-4 部门）</h3>
+      ${
+        lessons.length === 0
+          ? '<p class="muted">暂无已蒸馏的历史误判或过严复盘教训。</p>'
+          : `<ul style="padding-left:18px;margin:0;display:grid;gap:6px;">
+              ${lessons
+                .slice(0, 8)
+                .map(
+                  (ls) =>
+                    `<li style="font-size:0.86rem;"><span class="badge badge-tag">${esc(ls.lesson_type)}</span> <strong>${esc(ls.symbol)}</strong> [${esc(ls.asset_class)}/${esc(ls.horizon_tag)}]：${esc(ls.lesson_text)} <span class="muted">(${esc(ls.regime_summary)})</span></li>`
+                )
+                .join('')}
+            </ul>`
+      }
     </div>
 
     <div class="card">

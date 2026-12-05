@@ -28,6 +28,10 @@ export async function renderDeepDiveView(container, prefill = {}, { onCompletedC
           </select>
         </div>
         <input id="d-focus" class="input" placeholder="临时特别关注点（可选，例如：重点查现金流和下周CPI窗口）" />
+        <label class="muted" style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+          <input id="d-bypass" type="checkbox" ${prefill.bypass_hard_veto ? 'checked' : ''} />
+          <span>申诉复核模式（跳过第1部门硬红线快速熔断，强制运行完整 5 部门推理）</span>
+        </label>
         <div>
           <button type="submit" id="btn-start-deep" class="btn btn-primary">🚀 立即启动 5 部门深度体检</button>
         </div>
@@ -127,6 +131,7 @@ export async function renderDeepDiveView(container, prefill = {}, { onCompletedC
     const asset_class = container.querySelector('#d-asset').value;
     const horizon_tag = container.querySelector('#d-horizon').value;
     const focus_note = container.querySelector('#d-focus').value.trim();
+    const bypass_hard_veto = Boolean(container.querySelector('#d-bypass')?.checked);
 
     progCard.classList.remove('hidden');
     titleEl.textContent = `标的代码: ${symbol} (${horizon_tag === 'SWING' ? '[波段]' : '[配置]'})`;
@@ -135,7 +140,7 @@ export async function renderDeepDiveView(container, prefill = {}, { onCompletedC
     timelineEl.innerHTML = '<div class="muted">正在调度 5 部门状态图节点...</div>';
 
     try {
-      const created = await RiskApi.runDeepDive({ symbol, asset_class, horizon_tag, focus_note, wait: false });
+      const created = await RiskApi.runDeepDive({ symbol, asset_class, horizon_tag, focus_note, bypass_hard_veto, wait: false });
       const runId = created.run_id;
       await refreshRecentRuns();
 

@@ -18,7 +18,11 @@ from app.risk_company.auth import (
     verify_ingest_token,
     create_session_cookie,
     verify_session_token,
+    create_csrf_token,
+    verify_csrf_token,
+    verify_desk_session,
 )
+from starlette.requests import Request
 
 
 def test_default_database_url_is_portable():
@@ -27,6 +31,10 @@ def test_default_database_url_is_portable():
     assert s.database_url.startswith("sqlite:///")
     assert s.scheduler_timezone == "America/New_York"
     assert s.max_concurrent_deep_dives == 2
+    assert s.dev_allow_no_auth is False
+    assert s.enable_legacy_routes is False
+    assert "*" not in s.allowed_origins_list
+    assert "*" not in s.allowed_hosts_list
 
 
 def test_risk_tables_creation_and_wal(tmp_path):
@@ -64,3 +72,30 @@ def test_session_cookie_bound_to_current_password():
     token = create_session_cookie("pass123", secret="test-secret")
     assert verify_session_token(token, secret="test-secret", expected_password="pass123") is True
     assert verify_session_token(token, secret="test-secret", expected_password="changed-pass") is False
+
+
+def test_fail_closed_auth_and_csrf_binding(monkeypatch):
+    from app.core.config import settings
+
+    # Empty ingest token must fail-closed by default
+    with pytest.raises(HTTPException) as exc_ing:
+        verify_ingest_token("", expected_token="")
+    assert exc_ing.value.status_code == 401
+
+    # Empty desk password must fail-closed unless dev_allow_no_auth=True
+    monkeypatch.setattr(settings, "desk_password", "")
+    monkeypatch.setattr(settings, "dev_allow_no_auth", False)
+    req = Request({"type": "http", "method": "GET", "headers": [], "path": "/api/v1/risk/watchlist"})
+    with pytest.raises(HTTPException) as exc_desk:
+        verify_desk_session(req)
+    assert exc_desk.value.status_code == 401
+
+    # Explicit dev opt-in allows local open mode
+    monkeypatch.setattr(settings, "dev_allow_no_auth", True)
+    verify_desk_session(req)
+
+    # CSRF token is bound to session token
+    csrf = create_csrf_token("sess-abc", secret="test-secret")
+    assert verify_csrf_token(csrf, "sess-abc", secret="test-secret") is True
+    assert verify_csrf_token(csrf, "sess-other", secret="test-secret") is False
+    assert verify_csrf_token("tampered", "sess-abc", secret="test-secret") is False
