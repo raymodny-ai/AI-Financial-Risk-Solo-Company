@@ -30,11 +30,28 @@ class ToolEvidence(BaseModel):
     metrics: Dict[str, float] = Field(default_factory=dict)
 
 
+class CustomSpecialistSpec(BaseModel):
+    """Dynamic ad-hoc specialist proposed by the LLM triage dispatcher for ticker-specific risks."""
+
+    role_name: str = Field(..., min_length=2, max_length=64)
+    focus_area: str = Field(..., min_length=4, max_length=240)
+    rationale: str = Field(default="", max_length=240)
+
+
+class DispatchPlan(BaseModel):
+    """Structured triage decision returned by the LLM dispatcher after Department 1 quant analysis."""
+
+    selected_seats: List[str] = Field(default_factory=list)
+    custom_specialists: List[CustomSpecialistSpec] = Field(default_factory=list)
+    rationale: str = Field(default="", max_length=320)
+
+
 class SpecialistReport(BaseModel):
-    """Structured output from one of the 4 parallel Department 2 agents."""
+    """Structured output from a Department 2 built-in or ad-hoc specialist agent."""
 
     department_role: str
-    focus_mode: str = "FULL"  # FULL | LIGHT_CROSS
+    focus_mode: str = "FULL"  # FULL | LIGHT_CROSS | CUSTOM
+    is_custom: bool = False
     summary: str
     key_risks: List[str] = Field(default_factory=list)
     buffers: List[str] = Field(default_factory=list)

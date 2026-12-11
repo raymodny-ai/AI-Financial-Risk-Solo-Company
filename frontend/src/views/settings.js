@@ -3,16 +3,18 @@ import { RiskApi } from '../api.js';
 import { esc } from '../utils.js';
 
 export async function renderSettingsView(container) {
-  const [rulesRes, sysRes, regRes] = await Promise.all([
+  const [rulesRes, sysRes, regRes, notifRes] = await Promise.all([
     RiskApi.getRules(),
     RiskApi.getSystemStatus(),
     RiskApi.getRegistry().catch(() => ({ seats: [], playbooks: [], tools: [], config: {} })),
+    RiskApi.getNotificationsConfig().catch(() => ({ config: {} })),
   ]);
   const t = rulesRes.thresholds || {};
   const seats = regRes.seats || [];
   const playbooks = regRes.playbooks || [];
   const tools = regRes.tools || [];
   const extCfg = regRes.config || {};
+  const notifCfg = notifRes.config || {};
   const enabledSeats = new Set(extCfg.enabled_seats || []);
   const enabledTools = new Set(extCfg.enabled_tools || []);
 
@@ -154,6 +156,8 @@ export async function renderSettingsView(container) {
               <input id="ext-max-rounds" type="number" min="0" max="5" class="input" style="width:76px;" value="${esc(extCfg.max_tool_rounds_per_seat ?? 2)}" />
               <label class="muted">最大 Playbook 份数:</label>
               <input id="ext-max-pb" type="number" min="0" max="5" class="input" style="width:76px;" value="${esc(extCfg.max_playbooks_per_seat ?? 2)}" />
+              <label class="muted" title="第1部门后由调度 LLM 按需临时增派的专项专家上限（0=关闭）">AI 临时增派专家上限:</label>
+              <input id="ext-max-custom" type="number" min="0" max="2" class="input" style="width:76px;" value="${esc(extCfg.max_custom_specialists ?? 1)}" />
             </div>
           </div>
         </div>
@@ -173,6 +177,43 @@ export async function renderSettingsView(container) {
         <div class="actions">
           <button type="submit" class="btn btn-primary">💾 保存工位与技能配置</button>
           <span id="ext-msg" class="muted"></span>
+        </div>
+      </form>
+    </div>
+
+    <div class="card" style="margin-top:16px;">
+      <div class="card-header">
+        <div>
+          <h3>🔔 创始人秘书 IM 推送通道（企业微信 / 钉钉 Webhook）</h3>
+          <p class="muted">当任务停在「编组确认门禁」或生成「新待审体检卡」时，由秘书自动推送 Markdown 简报。</p>
+        </div>
+        <button id="btn-test-notif" type="button" class="btn btn-secondary btn-sm">📨 发送测试推送</button>
+      </div>
+      <form id="notif-form" class="stack-form" style="margin-top:12px;">
+        <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;">
+          <input id="n-enabled" type="checkbox" ${notifCfg.enabled ? 'checked' : ''} />
+          <strong>启用自动 IM 推送汇报</strong>
+        </label>
+        <label class="muted">企业微信群机器人 Webhook URL</label>
+        <input id="n-wecom" class="input" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." value="${esc(notifCfg.wecom_webhook_url || '')}" />
+        <label class="muted">钉钉群机器人 Webhook URL</label>
+        <input id="n-dingtalk" class="input" placeholder="https://oapi.dingtalk.com/robot/send?access_token=..." value="${esc(notifCfg.dingtalk_webhook_url || '')}" />
+        <label class="muted">钉钉加签密钥 Secret（可选，以 SEC 开头）</label>
+        <input id="n-ding-secret" type="password" class="input" placeholder="SEC..." value="${esc(notifCfg.dingtalk_webhook_secret || '')}" />
+        <div class="inline-form">
+          <label class="muted" style="display:inline-flex;align-items:center;gap:6px;">
+            <input id="n-on-dispatch" type="checkbox" ${notifCfg.notify_on_dispatch_gate !== false ? 'checked' : ''} /> 编组待确认时推送
+          </label>
+          <label class="muted" style="display:inline-flex;align-items:center;gap:6px;">
+            <input id="n-on-card" type="checkbox" ${notifCfg.notify_on_pending_card !== false ? 'checked' : ''} /> 新出待审卡时推送
+          </label>
+          <label class="muted" style="display:inline-flex;align-items:center;gap:6px;">
+            <input id="n-on-radar" type="checkbox" ${notifCfg.notify_on_radar_alert !== false ? 'checked' : ''} /> 雷达异动时推送
+          </label>
+        </div>
+        <div class="actions">
+          <button type="submit" class="btn btn-primary">💾 保存推送通道配置</button>
+          <span id="notif-msg" class="muted"></span>
         </div>
       </form>
     </div>
@@ -229,12 +270,14 @@ export async function renderSettingsView(container) {
     const selectedTools = Array.from(container.querySelectorAll('input[name="ext-tool"]:checked')).map((el) => el.value);
     const maxRounds = parseInt(container.querySelector('#ext-max-rounds')?.value ?? '2', 10);
     const maxPb = parseInt(container.querySelector('#ext-max-pb')?.value ?? '2', 10);
+    const maxCustom = parseInt(container.querySelector('#ext-max-custom')?.value ?? '1', 10);
     try {
       await RiskApi.updateExtensionsConfig({
         enabled_seats: selectedSeats,
         enabled_tools: selectedTools,
         max_tool_rounds_per_seat: Number.isNaN(maxRounds) ? 2 : maxRounds,
         max_playbooks_per_seat: Number.isNaN(maxPb) ? 2 : maxPb,
+        max_custom_specialists: Number.isNaN(maxCustom) ? 1 : maxCustom,
       });
       extMsg.textContent = '✓ AI 工位与技能扩展配置已保存（下次深检生效）';
     } catch (err) {
@@ -249,6 +292,39 @@ export async function renderSettingsView(container) {
       if (extMsg) extMsg.textContent = `✓ 已热重载 ${res.reloaded} 份 Playbook 技能框架`;
     } catch (err) {
       if (extMsg) extMsg.textContent = `重载失败: ${err.message}`;
+    }
+  });
+
+  container.querySelector('#notif-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const notifMsg = container.querySelector('#notif-msg');
+    try {
+      await RiskApi.updateNotificationsConfig({
+        enabled: Boolean(container.querySelector('#n-enabled')?.checked),
+        wecom_webhook_url: (container.querySelector('#n-wecom')?.value || '').trim(),
+        dingtalk_webhook_url: (container.querySelector('#n-dingtalk')?.value || '').trim(),
+        dingtalk_webhook_secret: (container.querySelector('#n-ding-secret')?.value || '').trim(),
+        notify_on_dispatch_gate: Boolean(container.querySelector('#n-on-dispatch')?.checked),
+        notify_on_pending_card: Boolean(container.querySelector('#n-on-card')?.checked),
+        notify_on_radar_alert: Boolean(container.querySelector('#n-on-radar')?.checked),
+      });
+      if (notifMsg) notifMsg.textContent = '✓ IM 推送通道配置已保存并即时生效';
+    } catch (err) {
+      if (notifMsg) notifMsg.textContent = `保存失败: ${err.message}`;
+    }
+  });
+
+  container.querySelector('#btn-test-notif')?.addEventListener('click', async () => {
+    const notifMsg = container.querySelector('#notif-msg');
+    if (notifMsg) notifMsg.textContent = '正在发送测试消息...';
+    try {
+      const res = await RiskApi.testNotifications();
+      const summary = Object.entries(res.results || {})
+        .map(([k, v]) => `${k}: ${v.ok ? '成功' : '失败(' + (v.detail || '') + ')'}`)
+        .join('；');
+      if (notifMsg) notifMsg.textContent = `测试结果：${summary}`;
+    } catch (err) {
+      if (notifMsg) notifMsg.textContent = `测试失败: ${err.message}`;
     }
   });
 }

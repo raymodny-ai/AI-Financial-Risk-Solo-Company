@@ -19,6 +19,18 @@ class Settings(BaseSettings):
     backups_dir: str = "./data/backups"
     logs_dir: str = "./data/logs"
 
+    # Online market data auto-fetch (Yahoo Finance v8 primary + Stooq fallback)
+    # Disabled by default in code so offline unit tests stay isolated; enable via .env on NAS/prod.
+    enable_auto_market_fetch: bool = False
+    market_fetch_timeout_seconds: float = 12.0
+    market_fetch_range: str = "2y"
+    market_fetch_cooldown_seconds: int = 900
+
+    # Founder Secretary IM Push Webhooks (WeCom / DingTalk)
+    wecom_webhook_url: str = ""
+    dingtalk_webhook_url: str = ""
+    dingtalk_webhook_secret: str = ""
+
     # Single-user security (for 24h NAS deployment)
     desk_password: str = ""
     ingest_token: str = ""

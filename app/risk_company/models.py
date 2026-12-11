@@ -162,3 +162,16 @@ class PostMortemLesson(Base):
     lesson_text = Column(Text, nullable=False)
     weight = Column(Float, nullable=False, default=1.0)
     created_at = Column(DateTime, default=func.now())
+
+
+class SecretaryMessage(Base):
+    """Persistent bidirectional chat log between Founder and Founder Secretary."""
+
+    __tablename__ = "secretary_messages"
+
+    id = Column(Integer, primary_key=True, index=True)
+    role = Column(String(16), nullable=False)  # user | assistant
+    content = Column(Text, nullable=False)
+    actions_taken = Column(JSONColumn, default=list)
+    guardrail_triggered = Column(Boolean, default=False)
+    created_at = Column(DateTime, default=func.now())

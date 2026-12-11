@@ -17,6 +17,7 @@ from app.risk_company.log_service import clear_system_logs, read_raw_log_text, r
 from app.risk_company.models import RiskCard, WatchlistItem
 from app.risk_company.routes.deps import get_runner
 from app.risk_company.scheduler import _sqlite_file_from_url, backup_sqlite_db
+from app.risk_company.schemas import FetchFeedRequest
 
 router = APIRouter()
 
@@ -34,6 +35,21 @@ async def ingest_feed_data(
         runner = get_runner(request)
         await runner.run_radar(symbols=[payload.symbol.upper()])
     return {"status": "ok", **saved}
+
+
+@router.post("/feeds/fetch", dependencies=[Depends(verify_desk_session)])
+def fetch_feed_online(
+    payload: FetchFeedRequest,
+    db: Session = Depends(get_db),
+):
+    """Manually fetch latest daily OHLCV bars online and cache to user_feeds/bars/."""
+    provider = UserFeedDataProvider(settings.user_feeds_dir, db_session=db, auto_fetch=True)
+    result = provider.ensure_market_data(
+        symbol=payload.symbol,
+        asset_class=payload.asset_class,
+        force=payload.force,
+    )
+    return {"status": "ok" if result.get("fetched") else "skipped", **result}
 
 
 @router.post("/system/backup", dependencies=[Depends(verify_desk_session)])
@@ -79,6 +95,7 @@ def get_system_status(request: Request, db: Session = Depends(get_db)):
         "fast_model": settings.fast_model,
         "reasoning_model": settings.reasoning_model,
         "feeds_dir": str(Path(settings.user_feeds_dir).resolve()),
+        "auto_market_fetch_enabled": settings.enable_auto_market_fetch,
         "available_feed_symbols": available,
         "pending_cards_count": db.query(RiskCard).filter_by(status="PENDING_REVIEW").count(),
         "archived_cards_count": db.query(RiskCard).filter_by(status="ARCHIVED").count(),

@@ -11,6 +11,12 @@ import exchange_calendars as xcals
 import pandas as pd
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
+from app.risk_company.data_providers.fetcher import (
+    fetch_daily_bars_online,
+    is_in_cooldown,
+    mark_fetched,
+)
 from app.risk_company.data_providers.schemas import (
     AssetClass,
     AssetMetadata,
@@ -85,11 +91,112 @@ def _atomic_write_csv(target: Path, df: pd.DataFrame) -> None:
 
 
 class UserFeedDataProvider:
-    """Loads daily market data from user_feeds/ (with path-traversal guards and SQLite fallback)."""
+    """Loads daily market data from user_feeds/ (with path-traversal guards, optional online auto-fetch, and SQLite fallback)."""
 
-    def __init__(self, feeds_dir: str | Path, db_session: Optional[Session] = None):
+    def __init__(
+        self,
+        feeds_dir: str | Path,
+        db_session: Optional[Session] = None,
+        auto_fetch: Optional[bool] = None,
+    ):
         self.feeds_dir = Path(feeds_dir)
         self.db_session = db_session
+        self.auto_fetch = settings.enable_auto_market_fetch if auto_fetch is None else bool(auto_fetch)
+
+    def ensure_market_data(
+        self,
+        symbol: str,
+        asset_class: AssetClass = AssetClass.STOCK,
+        as_of_date: Optional[date] = None,
+        force: bool = False,
+    ) -> Dict[str, Any]:
+        """Ensure fresh daily bars exist locally in user_feeds/bars/{SYMBOL}.csv via online fetch if needed."""
+        sym = validate_safe_symbol(symbol)
+        existing = self._read_bars_file(sym)
+        check_df = existing
+        if as_of_date is not None and not check_df.empty:
+            check_df = check_df[check_df["date"] <= as_of_date].reset_index(drop=True)
+        last_bar_date = check_df["date"].iloc[-1] if not check_df.empty else None
+        is_stale, expected_session = check_freshness(last_bar_date, as_of_date=as_of_date)
+
+        if not force:
+            if not self.auto_fetch:
+                return {
+                    "symbol": sym,
+                    "fetched": False,
+                    "source": "cache",
+                    "rows": len(existing),
+                    "last_bar_date": str(last_bar_date) if last_bar_date else None,
+                    "reason": "auto_fetch_disabled",
+                }
+            if not existing.empty and not is_stale:
+                return {
+                    "symbol": sym,
+                    "fetched": False,
+                    "source": "cache",
+                    "rows": len(existing),
+                    "last_bar_date": str(last_bar_date) if last_bar_date else None,
+                    "reason": "already_fresh",
+                }
+            if is_in_cooldown(sym, settings.market_fetch_cooldown_seconds):
+                return {
+                    "symbol": sym,
+                    "fetched": False,
+                    "source": "cache",
+                    "rows": len(existing),
+                    "last_bar_date": str(last_bar_date) if last_bar_date else None,
+                    "reason": "cooldown_active",
+                }
+
+        mark_fetched(sym)
+        fetched_df, meta, source = fetch_daily_bars_online(
+            sym,
+            range_str=settings.market_fetch_range,
+            timeout=settings.market_fetch_timeout_seconds,
+        )
+        if fetched_df.empty:
+            return {
+                "symbol": sym,
+                "fetched": False,
+                "source": "none",
+                "rows": len(existing),
+                "last_bar_date": str(last_bar_date) if last_bar_date else None,
+                "reason": "upstream_unavailable_or_unknown_symbol",
+            }
+
+        if not existing.empty:
+            combined = pd.concat([existing, fetched_df], ignore_index=True)
+            combined = combined.sort_values("date").drop_duplicates(subset=["date"], keep="last").reset_index(drop=True)
+        else:
+            combined = fetched_df
+
+        bars_path = self._safe_feed_path("bars", f"{sym}.csv")
+        _atomic_write_csv(bars_path, combined)
+
+        # Write lightweight metadata if missing and upstream returned a company/fund name
+        meta_path = self._safe_feed_path("metadata", f"{sym}.json")
+        if not meta_path.exists() and meta.get("name"):
+            meta_obj = {
+                "symbol": sym,
+                "asset_class": asset_class.value,
+                "name": meta["name"],
+            }
+            if meta.get("currency"):
+                meta_obj["currency"] = meta["currency"]
+            if meta.get("exchange"):
+                meta_obj["exchange"] = meta["exchange"]
+            _atomic_write_text(meta_path, json.dumps(meta_obj, ensure_ascii=False, indent=2))
+
+        new_last = combined["date"].iloc[-1] if not combined.empty else None
+        return {
+            "symbol": sym,
+            "fetched": True,
+            "source": source,
+            "rows": len(combined),
+            "last_bar_date": str(new_last) if new_last else None,
+            "expected_latest_session": str(expected_session),
+            "reason": "ok",
+        }
 
     def _safe_feed_path(self, subdir: str, filename: str) -> Path:
         base = self.feeds_dir.resolve()
@@ -228,6 +335,15 @@ class UserFeedDataProvider:
 
         last_bar_date = bars["date"].iloc[-1] if not bars.empty else None
         is_stale, expected_session = check_freshness(last_bar_date, as_of_date=as_of_date)
+
+        if self.auto_fetch and (bars.empty or is_stale):
+            fetch_res = self.ensure_market_data(sym, asset_class, as_of_date=as_of_date, force=False)
+            if fetch_res.get("fetched"):
+                bars = self._read_bars_file(sym)
+                if as_of_date is not None and not bars.empty:
+                    bars = bars[bars["date"] <= as_of_date].reset_index(drop=True)
+                last_bar_date = bars["date"].iloc[-1] if not bars.empty else None
+                is_stale, expected_session = check_freshness(last_bar_date, as_of_date=as_of_date)
 
         metadata = self._load_metadata(sym, asset_class)
         events = self._load_events_file(self._safe_feed_path("events", f"{sym}.json"))

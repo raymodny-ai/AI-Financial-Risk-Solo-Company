@@ -60,6 +60,7 @@ export const RiskApi = {
   deleteWatchlist: (symbol) => apiFetch(`/watchlist/${encodeURIComponent(symbol)}`, { method: 'DELETE' }),
 
   runRadar: (payload = {}) => apiFetch('/radar/run', { method: 'POST', body: JSON.stringify(payload) }),
+  fetchFeed: (payload) => apiFetch('/feeds/fetch', { method: 'POST', body: JSON.stringify(payload) }),
   runDeepDive: (payload) => apiFetch('/deep-dive/run', { method: 'POST', body: JSON.stringify(payload) }),
   runAllDeepDive: () => apiFetch('/watchlist/deep-dive-all', { method: 'POST' }),
 
@@ -69,6 +70,13 @@ export const RiskApi = {
     return apiFetch(`/runs?${params.toString()}`);
   },
   getRun: (runId) => apiFetch(`/runs/${encodeURIComponent(runId)}`),
+  confirmDispatch: (runId, payload) =>
+    apiFetch(`/runs/${encodeURIComponent(runId)}/confirm-dispatch`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteRun: (runId) => apiFetch(`/runs/${encodeURIComponent(runId)}`, { method: 'DELETE' }),
+  batchDeleteRuns: (run_ids) => apiFetch('/runs/batch-delete', { method: 'POST', body: JSON.stringify({ run_ids }) }),
 
   getPendingCards: () => apiFetch('/cards/pending'),
   getCard: (cardId) => apiFetch(`/cards/${encodeURIComponent(cardId)}`),
@@ -97,6 +105,16 @@ export const RiskApi = {
   getRegistry: () => apiFetch('/registry'),
   updateExtensionsConfig: (payload) => apiFetch('/config/extensions', { method: 'PUT', body: JSON.stringify(payload) }),
   reloadSkills: () => apiFetch('/skills/reload', { method: 'POST' }),
+
+  getSecretaryBriefing: () => apiFetch('/secretary/briefing'),
+  getSecretaryMessages: (limit = 50) => apiFetch(`/secretary/messages?limit=${limit}`),
+  clearSecretaryMessages: () => apiFetch('/secretary/messages', { method: 'DELETE' }),
+  chatSecretary: (message) => apiFetch('/secretary/chat', { method: 'POST', body: JSON.stringify({ message }) }),
+  pushSecretaryBriefing: () => apiFetch('/secretary/push-briefing', { method: 'POST' }),
+
+  getNotificationsConfig: () => apiFetch('/config/notifications'),
+  updateNotificationsConfig: (payload) => apiFetch('/config/notifications', { method: 'PUT', body: JSON.stringify(payload) }),
+  testNotifications: () => apiFetch('/notifications/test', { method: 'POST' }),
 
   getSystemStatus: () => apiFetch('/system/status'),
   getSystemLogs: ({ limit = 200, level = 'ALL', q = '' } = {}) => {

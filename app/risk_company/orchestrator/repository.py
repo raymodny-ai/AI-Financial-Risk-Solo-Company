@@ -63,6 +63,14 @@ def reconstruct_bundle(provider: UserFeedDataProvider, state: Dict[str, Any]) ->
 _VALID_OVERRIDE_CODES = {"QUANT_NOISE", "EVENT_PRICED_IN", "SCALING_IN", "MACRO_HEDGE", "OTHER"}
 
 
+class DuplicateRunError(ValueError):
+    """Raised when attempting to enqueue a duplicate deep-dive for an already active symbol."""
+
+    def __init__(self, message: str, existing_run_id: str) -> None:
+        super().__init__(message)
+        self.existing_run_id = existing_run_id
+
+
 def submit_human_decision(
     db: Session,
     card_id: str,
@@ -310,11 +318,140 @@ class WorkflowRepository:
         with self.session_factory() as db:
             run_row = db.query(WorkflowRun).filter_by(run_id=run_id).first()
             if run_row:
-                run_row.status = "PENDING_REVIEW" if final_state.get("_interrupted_before") == "human_review" else "COMPLETED"
+                interrupted = final_state.get("_interrupted_before")
+                if interrupted == "dispatch_gate":
+                    run_row.status = "AWAITING_DISPATCH"
+                    run_row.current_node = "dispatch_gate"
+                elif interrupted == "human_review":
+                    run_row.status = "PENDING_REVIEW"
+                else:
+                    run_row.status = "COMPLETED"
                 run_row.state_json = final_state
                 run_row.timeline = final_state.get("timeline", [])
                 run_row.llm_mode = final_state.get("llm_mode", run_row.llm_mode)
                 db.commit()
+
+                # Auto-notify Founder via configured IM webhooks on dispatch gate or new pending card
+                try:
+                    from app.risk_company.notifications.dispatcher import dispatch_event_notification
+
+                    if interrupted == "dispatch_gate":
+                        dp = final_state.get("dispatch_plan") or {}
+                        seats_str = "、".join(dp.get("selected_seats") or []) or "--"
+                        custom_str = "、".join(c.get("role_name", "") for c in (dp.get("custom_specialists") or []))
+                        body = (
+                            f"- **标的**：`{run_row.symbol}` ({run_row.asset_class} / {run_row.horizon_tag})\n"
+                            f"- **任务号**：`{run_id}`\n"
+                            f"- **拟派系统专家**：{seats_str}\n"
+                            + (f"- **AI 临时增派**：{custom_str}\n" if custom_str else "")
+                            + f"- **调度理由**：{dp.get('rationale', '请前往总控台审阅并放行')}\n"
+                            + "\n请前往总控台「💼 秘书办公室」或「🧪 点名深检」确认放行。"
+                        )
+                        dispatch_event_notification(db, "dispatch_gate", f"⏸️ 编组待确认 · {run_row.symbol}", body)
+                    elif interrupted == "human_review" and final_state.get("card_id"):
+                        cp = final_state.get("card_payload") or {}
+                        rating = cp.get("final_rating", "UNKNOWN")
+                        icon = "🔴" if rating == "HIGH_RED" else ("🟡" if rating == "MEDIUM_YELLOW" else "🟢")
+                        body = (
+                            f"- **标的**：`{run_row.symbol}` · **AI 评级**：{icon} `{rating}`\n"
+                            f"- **体检卡号**：`{final_state.get('card_id')}`\n"
+                            f"- **核心结论**：{str(cp.get('executive_summary', ''))[:180]}\n"
+                            f"- **硬红线 / 黄灯**：{len(cp.get('red_vetoes') or [])} / {len(cp.get('yellow_alerts') or [])}\n"
+                            + "\n请前往「🎯 待审总控台」亲自终审签发。"
+                        )
+                        dispatch_event_notification(db, "pending_card", f"📋 新出待审体检卡 · {run_row.symbol}", body)
+                except Exception:
+                    pass
+
+    def confirm_dispatch_plan(
+        self,
+        run_id: str,
+        selected_seats: List[str],
+        custom_specialists: List[Dict[str, Any]],
+        rationale: str = "",
+    ) -> Tuple[bool, Optional[str], int]:
+        """Apply founder-confirmed dispatch plan and transition AWAITING_DISPATCH -> QUEUED."""
+        with self.session_factory() as db:
+            run_row = db.query(WorkflowRun).filter_by(run_id=run_id).first()
+            if run_row is None:
+                return False, "运行记录不存在", 0
+            if run_row.status != "AWAITING_DISPATCH":
+                return False, f"当前任务状态为 {run_row.status}，非等待编组确认状态", 0
+            if not selected_seats and not custom_specialists:
+                return False, "至少需要保留 1 位系统专家或 1 位临时专项专家", 0
+
+            st = dict(run_row.state_json or {})
+            prev_plan = dict(st.get("dispatch_plan") or {})
+            st["dispatch_plan"] = {
+                "source": "founder_confirmed",
+                "selected_seats": list(dict.fromkeys(selected_seats)),
+                "custom_specialists": custom_specialists,
+                "rationale": rationale.strip() or prev_plan.get("rationale") or "创始人已确认编组方案",
+            }
+            st["dispatch_confirmed"] = True
+            st.pop("_interrupted_before", None)
+            run_row.state_json = st
+            run_row.status = "QUEUED"
+            run_row.current_node = "specialists_node"
+            last_cp = (
+                db.query(WorkflowCheckpoint)
+                .filter_by(run_id=run_id)
+                .order_by(WorkflowCheckpoint.step_seq.desc())
+                .first()
+            )
+            step_seq = last_cp.step_seq if last_cp else 2
+            db.commit()
+            return True, None, step_seq
+
+    def find_active_deep_dive(self, symbol: str) -> Optional[str]:
+        """Return existing run_id if symbol already has a QUEUED, RUNNING, or AWAITING_DISPATCH DEEP_DIVE."""
+        sym = validate_safe_symbol(symbol)
+        with self.session_factory() as db:
+            row = (
+                db.query(WorkflowRun.run_id)
+                .filter(
+                    WorkflowRun.symbol == sym,
+                    WorkflowRun.mode == "DEEP_DIVE",
+                    WorkflowRun.status.in_(["QUEUED", "RUNNING", "AWAITING_DISPATCH"]),
+                )
+                .order_by(WorkflowRun.started_at.asc())
+                .first()
+            )
+            return row[0] if row else None
+
+    def mark_run_running(self, run_id: str, start_node: Optional[str] = None) -> bool:
+        """Transition a QUEUED run to RUNNING right after acquiring execution semaphore."""
+        with self.session_factory() as db:
+            run_row = db.query(WorkflowRun).filter_by(run_id=run_id).first()
+            if run_row is None or run_row.status not in ("QUEUED", "RUNNING"):
+                return False
+            run_row.status = "RUNNING"
+            run_row.current_node = start_node or run_row.current_node or "quant_node"
+            if run_row.current_node in ("queued", "start"):
+                run_row.current_node = "quant_node"
+            db.commit()
+            return True
+
+    def delete_run(self, run_id: str) -> Tuple[bool, Optional[str]]:
+        """Delete a WorkflowRun (and checkpoints / unsealed pending card), protecting ARCHIVED audits."""
+        with self.session_factory() as db:
+            run_row = db.query(WorkflowRun).filter_by(run_id=run_id).first()
+            if run_row is None:
+                return False, "运行记录不存在"
+            cards = db.query(RiskCard).filter_by(run_id=run_id).all()
+            for c in cards:
+                if c.status == "ARCHIVED":
+                    return False, f"任务 {run_id} 已归档封存为不可变审计记录，禁止删除"
+                has_audit = db.query(ReviewAudit.id).filter_by(card_id=c.card_id).first() is not None
+                has_lesson = db.query(PostMortemLesson.id).filter_by(card_id=c.card_id).first() is not None
+                if has_audit or has_lesson:
+                    return False, f"任务 {run_id} 存在关联审计或复盘记忆记录，禁止删除"
+            for c in cards:
+                db.delete(c)
+            db.query(WorkflowCheckpoint).filter_by(run_id=run_id).delete(synchronize_session=False)
+            db.delete(run_row)
+            db.commit()
+            return True, None
 
     def create_deep_dive_run(
         self,
@@ -324,10 +461,29 @@ class WorkflowRepository:
         focus_note: str = "",
         as_of_date: Optional[date] = None,
         bypass_hard_veto: bool = False,
+        allow_duplicate: bool = False,
+        require_dispatch_confirm: bool = False,
     ) -> str:
         sym = validate_safe_symbol(symbol)
         run_id = f"DEEP-{sym}-{uuid.uuid4().hex[:8].upper()}"
         with self.session_factory() as db:
+            if not allow_duplicate:
+                existing = (
+                    db.query(WorkflowRun)
+                    .filter(
+                        WorkflowRun.symbol == sym,
+                        WorkflowRun.mode == "DEEP_DIVE",
+                        WorkflowRun.status.in_(["QUEUED", "RUNNING", "AWAITING_DISPATCH"]),
+                    )
+                    .order_by(WorkflowRun.started_at.asc())
+                    .first()
+                )
+                if existing is not None:
+                    st_label = "执行" if existing.status == "RUNNING" else ("等待确认编组" if existing.status == "AWAITING_DISPATCH" else "排队")
+                    raise DuplicateRunError(
+                        f"标的 {sym} 已有正在{st_label}的深度体检任务 ({existing.run_id})，请勿重复提交",
+                        existing_run_id=existing.run_id,
+                    )
             from app.risk_company.agents.registry import load_extensions_config
 
             _, debate_rounds = load_active_rule_config(db)
@@ -364,6 +520,10 @@ class WorkflowRepository:
                 "enabled_tools": ext_cfg["enabled_tools"],
                 "max_tool_rounds_per_seat": ext_cfg["max_tool_rounds_per_seat"],
                 "max_playbooks_per_seat": ext_cfg["max_playbooks_per_seat"],
+                "max_custom_specialists": ext_cfg["max_custom_specialists"],
+                "require_dispatch_confirm": bool(require_dispatch_confirm),
+                "dispatch_confirmed": False,
+                "dispatch_plan": {},
                 "matched_skills": [],
                 "tool_evidence": [],
                 "extension_telemetry": [],
@@ -378,7 +538,8 @@ class WorkflowRepository:
                     asset_class=asset_class.value,
                     horizon_tag=horizon.value,
                     mode="DEEP_DIVE",
-                    status="RUNNING",
+                    status="QUEUED",
+                    current_node="queued",
                     focus_note=focus_note,
                     state_json=init_state,
                 )
@@ -395,8 +556,15 @@ class WorkflowRepository:
                 sr.status = "FAILED"
                 sr.error_message = "进程重启中断"
                 sr.finished_at = _utc_now_naive()
-            running = db.query(WorkflowRun).filter_by(status="RUNNING", mode="DEEP_DIVE").all()
-            candidates = [r.run_id for r in running]
+            active_deep = (
+                db.query(WorkflowRun)
+                .filter(WorkflowRun.mode == "DEEP_DIVE", WorkflowRun.status.in_(["RUNNING", "QUEUED"]))
+                .order_by(WorkflowRun.started_at.asc())
+                .all()
+            )
+            for row in active_deep:
+                row.status = "QUEUED"
+            candidates = [r.run_id for r in active_deep]
             db.commit()
 
         for run_id in candidates:

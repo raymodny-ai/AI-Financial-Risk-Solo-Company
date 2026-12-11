@@ -315,6 +315,31 @@ def compute_quant_snapshot(
     else:
         metrics["Q-GEN-Z60"] = QuantMetric(metric_id="Q-GEN-Z60", label="60日均线偏离 Z-Score", value=None, status=MetricStatus.SHORT_HISTORY)
 
+    for w, mid, lbl in [
+        (20, "Q-TECH-MA20-DEV", "20日均线偏离度"),
+        (60, "Q-TECH-MA60-DEV", "60日均线偏离度"),
+        (200, "Q-TECH-MA200-DEV", "200日均线偏离度"),
+    ]:
+        if sample_days >= w:
+            ma_val = float(bars["adj_close"].iloc[-w:].mean())
+            cur_px = float(bars["adj_close"].iloc[-1])
+            dev = _clean_float(((cur_px / ma_val) - 1.0) * 100.0, 2) if ma_val > 0 else None
+            metrics[mid] = QuantMetric(
+                metric_id=mid,
+                label=lbl,
+                value=dev,
+                unit="%",
+                status=MetricStatus.OK if dev is not None else MetricStatus.UNAVAILABLE_DEGRADED,
+            )
+        else:
+            metrics[mid] = QuantMetric(
+                metric_id=mid,
+                label=lbl,
+                value=None,
+                unit="%",
+                status=MetricStatus.SHORT_HISTORY,
+            )
+
     dollar_vol = (bars["close"] * bars["volume"]).replace([np.inf, -np.inf], np.nan).dropna()
     adv20 = _clean_float(float(dollar_vol.iloc[-min(20, len(dollar_vol)):].mean()), 2) if not dollar_vol.empty else None
     adv250 = _clean_float(float(dollar_vol.iloc[-min(250, len(dollar_vol)):].mean()), 2) if not dollar_vol.empty else None

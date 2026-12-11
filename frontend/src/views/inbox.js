@@ -104,11 +104,28 @@ export function renderRiskCardDetail(card, { readOnly = false, onSignedOff = nul
     )
     .join('');
 
+  const dispatchPlan = p.dispatch_plan || {};
+  const dispatchSummaryHtml =
+    dispatchPlan && (dispatchPlan.rationale || (dispatchPlan.selected_seats || []).length)
+      ? `<div class="metric-tile" style="margin-bottom:10px;font-size:0.84rem;">
+          <div class="m-label">🧠 第1→2部门 · AI 智能编组调度</div>
+          <div style="margin-top:4px;">
+            <strong>选派系统工位：</strong>${esc((dispatchPlan.selected_seats || []).join('、') || '--')}
+            ${
+              (dispatchPlan.custom_specialists || []).length
+                ? ` · <strong>✨ AI 临时增派：</strong>${dispatchPlan.custom_specialists.map((c) => esc(c.role_name)).join('、')}`
+                : ''
+            }
+          </div>
+          ${dispatchPlan.rationale ? `<div class="muted" style="margin-top:4px;">调度理由：${esc(dispatchPlan.rationale)}</div>` : ''}
+        </div>`
+      : '';
+
   const briefsHtml = briefs
     .map(
       (b) => `
       <div class="metric-tile">
-        <div class="m-label">${esc(b.department_role)} · ${esc(b.focus_mode)}</div>
+        <div class="m-label">${esc(b.department_role)} · ${esc(b.focus_mode)} ${b.is_custom ? '<span class="badge badge-tag">✨ AI 临时增派</span>' : ''}</div>
         <p style="font-size:0.85rem;margin:6px 0;">${esc(b.summary)}</p>
         <ul style="padding-left:16px;font-size:0.82rem;color:var(--color-text-secondary);">
           ${(b.key_risks || []).map((rk) => `<li>${esc(rk)}</li>`).join('')}
@@ -204,8 +221,9 @@ export function renderRiskCardDetail(card, { readOnly = false, onSignedOff = nul
 
     ${
       briefsHtml
-        ? `<details style="margin-bottom:16px;">
-            <summary style="cursor:pointer;font-weight:600;margin-bottom:8px;">🔍 第2部门 · 专项情报简报（点击展开 ${briefs.length} 路）</summary>
+        ? `<details style="margin-bottom:16px;" open>
+            <summary style="cursor:pointer;font-weight:600;margin-bottom:8px;">🔍 第2部门 · 专项情报简报（点击折叠/展开 ${briefs.length} 路）</summary>
+            ${dispatchSummaryHtml}
             <div class="two-col">${briefsHtml}</div>
           </details>`
         : '<div class="muted" style="margin-bottom:16px;">⚡ 本卡由第1部门硬红线快速熔断生成，已跳过第2部门多智能体推理（如需强制推演可点击右上角“申诉复核”）。</div>'

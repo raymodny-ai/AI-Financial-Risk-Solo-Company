@@ -73,6 +73,7 @@ def default_extensions_config() -> Dict[str, Any]:
         "enabled_tools": list(DEFAULT_ENABLED_TOOLS),
         "max_tool_rounds_per_seat": 2,
         "max_playbooks_per_seat": 2,
+        "max_custom_specialists": 1,
     }
 
 
@@ -90,4 +91,6 @@ def load_extensions_config(db: Session) -> Dict[str, Any]:
             base["max_tool_rounds_per_seat"] = max(0, min(5, int(val["max_tool_rounds_per_seat"])))
         if val.get("max_playbooks_per_seat") is not None:
             base["max_playbooks_per_seat"] = max(0, min(5, int(val["max_playbooks_per_seat"])))
+        if val.get("max_custom_specialists") is not None:
+            base["max_custom_specialists"] = max(0, min(2, int(val["max_custom_specialists"])))
     return base

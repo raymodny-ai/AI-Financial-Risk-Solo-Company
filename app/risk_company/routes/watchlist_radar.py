@@ -130,17 +130,28 @@ def trigger_watchlist_deep_dive_all(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
 ):
+    from app.risk_company.orchestrator.repository import DuplicateRunError
+
     runner = get_runner(request)
     items = db.query(WatchlistItem).filter_by(enabled=True).order_by(WatchlistItem.symbol.asc()).all()
     run_ids: List[str] = []
+    skipped_symbols: List[str] = []
     for item in items:
-        rid = runner.create_deep_dive_run(
-            symbol=item.symbol,
-            asset_class=AssetClass(item.asset_class),
-            horizon=HorizonTag(item.horizon_tag),
-            focus_note="观察池全盘深度体检",
-        )
-        run_ids.append(rid)
+        try:
+            rid = runner.create_deep_dive_run(
+                symbol=item.symbol,
+                asset_class=AssetClass(item.asset_class),
+                horizon=HorizonTag(item.horizon_tag),
+                focus_note="观察池全盘深度体检",
+            )
+            run_ids.append(rid)
+        except DuplicateRunError:
+            skipped_symbols.append(item.symbol)
     if run_ids:
         background_tasks.add_task(runner.execute_deep_dive_batch, run_ids)
-    return {"queued": len(run_ids), "run_ids": run_ids}
+    return {
+        "queued": len(run_ids),
+        "run_ids": run_ids,
+        "skipped": len(skipped_symbols),
+        "skipped_symbols": skipped_symbols,
+    }

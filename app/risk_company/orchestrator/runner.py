@@ -15,6 +15,7 @@ from app.risk_company.data_providers.schemas import AssetClass, HorizonTag
 from app.risk_company.llm.router import LLMRouter
 from app.risk_company.orchestrator.graph import CompiledGraph
 from app.risk_company.orchestrator.repository import (
+    DuplicateRunError,
     WorkflowRepository,
     _merge_llm_modes,
     load_active_rule_config,
@@ -26,6 +27,7 @@ from app.risk_company.quant.calculator import compute_quant_snapshot
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "DuplicateRunError",
     "RiskWorkflowRunner",
     "load_active_rule_config",
     "submit_human_decision",
@@ -48,6 +50,8 @@ class RiskWorkflowRunner:
         self.router = router
         self.repo = WorkflowRepository(session_factory=session_factory, feeds_dir=self.feeds_dir)
         self._semaphore = asyncio.Semaphore(max(1, max_concurrent_deep_dives))
+        self._active_tasks: Dict[str, asyncio.Task] = {}
+        self._cancelled_ids: set[str] = set()
 
     def _build_graph(self, run_router: LLMRouter) -> CompiledGraph:
         return build_risk_graph(
@@ -118,11 +122,35 @@ class RiskWorkflowRunner:
 
         return results
 
+    def cancel_run(self, run_id: str) -> None:
+        """Mark run_id as cancelled and cancel any active asyncio Task executing it."""
+        self._cancelled_ids.add(run_id)
+        task = self._active_tasks.get(run_id)
+        if task is not None and not task.done():
+            task.cancel()
+
+    def find_active_deep_dive(self, symbol: str) -> Optional[str]:
+        return self.repo.find_active_deep_dive(symbol)
+
+    def delete_run(self, run_id: str) -> tuple[bool, Optional[str]]:
+        self.cancel_run(run_id)
+        return self.repo.delete_run(run_id)
+
     async def execute_deep_dive_run(self, run_id: str, start_node: Optional[str] = None, initial_step: int = 0) -> str:
         """Execute (or resume) a deep-dive run under the concurrency semaphore."""
+        if run_id in self._cancelled_ids:
+            return run_id
         async with self._semaphore:
+            if run_id in self._cancelled_ids:
+                return run_id
+            can_start = await asyncio.to_thread(self.repo.mark_run_running, run_id, start_node)
+            if not can_start:
+                return run_id
             state = await asyncio.to_thread(self.repo.load_run_state, run_id)
             compiled = self._build_graph(self.router.for_run())
+            cur_task = asyncio.current_task()
+            if cur_task is not None:
+                self._active_tasks[run_id] = cur_task
             try:
                 final_state = await compiled.run(
                     state,
@@ -130,11 +158,18 @@ class RiskWorkflowRunner:
                     start_node=start_node,
                     initial_step=initial_step,
                 )
-                await asyncio.to_thread(self.repo.finish_deep_dive_run, run_id, final_state)
+                if run_id not in self._cancelled_ids:
+                    await asyncio.to_thread(self.repo.finish_deep_dive_run, run_id, final_state)
+                return run_id
+            except asyncio.CancelledError:
+                logger.info("Deep-dive run %s cancelled by user.", run_id)
                 return run_id
             except Exception as exc:
-                await asyncio.to_thread(self.repo.fail_run, run_id, str(exc), False)
+                if run_id not in self._cancelled_ids:
+                    await asyncio.to_thread(self.repo.fail_run, run_id, str(exc), False)
                 raise
+            finally:
+                self._active_tasks.pop(run_id, None)
 
     async def execute_deep_dive_batch(self, run_ids: List[str]) -> None:
         """Execute multiple deep dives concurrently (bounded by self._semaphore)."""
@@ -151,6 +186,8 @@ class RiskWorkflowRunner:
         focus_note: str = "",
         as_of_date: Optional[date] = None,
         bypass_hard_veto: bool = False,
+        allow_duplicate: bool = False,
+        require_dispatch_confirm: bool = False,
     ) -> str:
         """Create and persist a new DEEP_DIVE WorkflowRun record."""
         return self.repo.create_deep_dive_run(
@@ -160,6 +197,23 @@ class RiskWorkflowRunner:
             focus_note=focus_note,
             as_of_date=as_of_date,
             bypass_hard_veto=bypass_hard_veto,
+            allow_duplicate=allow_duplicate,
+            require_dispatch_confirm=require_dispatch_confirm,
+        )
+
+    def confirm_dispatch_plan(
+        self,
+        run_id: str,
+        selected_seats: List[str],
+        custom_specialists: List[Dict[str, Any]],
+        rationale: str = "",
+    ) -> tuple[bool, Optional[str], int]:
+        """Confirm/edit dispatch plan for an AWAITING_DISPATCH run so it can resume."""
+        return self.repo.confirm_dispatch_plan(
+            run_id=run_id,
+            selected_seats=selected_seats,
+            custom_specialists=custom_specialists,
+            rationale=rationale,
         )
 
     async def run_deep_dive(

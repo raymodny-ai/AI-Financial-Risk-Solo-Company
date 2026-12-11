@@ -63,6 +63,7 @@ class DeepDiveRunRequest(BaseModel):
     as_of_date: Optional[date] = None
     wait: bool = False
     bypass_hard_veto: bool = False
+    require_dispatch_confirm: bool = False
 
     @field_validator("symbol")
     @classmethod
@@ -96,3 +97,58 @@ class ExtensionsConfigPayload(BaseModel):
     enabled_tools: List[str] = Field(default_factory=list)
     max_tool_rounds_per_seat: int = Field(default=2, ge=0, le=5)
     max_playbooks_per_seat: int = Field(default=2, ge=0, le=5)
+    max_custom_specialists: int = Field(default=1, ge=0, le=2)
+
+
+class FetchFeedRequest(BaseModel):
+    """Manual online market data fetch request (Yahoo Finance v8 + Stooq fallback)."""
+
+    symbol: str = Field(..., min_length=1, max_length=32)
+    asset_class: AssetClass = AssetClass.STOCK
+    force: bool = True
+
+    @field_validator("symbol")
+    @classmethod
+    def _check_sym(cls, v: str) -> str:
+        return validate_safe_symbol(v)
+
+
+class CustomSpecialistInput(BaseModel):
+    """Custom specialist entry editable by founder at the Dept 1->2 dispatch gate."""
+
+    role_name: str = Field(..., min_length=2, max_length=64)
+    focus_area: str = Field(..., min_length=4, max_length=240)
+    rationale: str = Field(default="", max_length=240)
+
+
+class ConfirmDispatchRequest(BaseModel):
+    """Founder confirmation/override payload to resume an AWAITING_DISPATCH run."""
+
+    selected_seats: List[str] = Field(default_factory=list)
+    custom_specialists: List[CustomSpecialistInput] = Field(default_factory=list)
+    rationale: str = Field(default="", max_length=320)
+    wait: bool = False
+
+
+class SecretaryChatRequest(BaseModel):
+    """Natural-language instruction or inquiry from Founder to Secretary."""
+
+    message: str = Field(..., min_length=1, max_length=2000)
+
+
+class NotificationsConfigPayload(BaseModel):
+    """Runtime IM push webhook configuration (WeCom / DingTalk)."""
+
+    enabled: bool = False
+    wecom_webhook_url: str = Field(default="", max_length=512)
+    dingtalk_webhook_url: str = Field(default="", max_length=512)
+    dingtalk_webhook_secret: str = Field(default="", max_length=256)
+    notify_on_dispatch_gate: bool = True
+    notify_on_pending_card: bool = True
+    notify_on_radar_alert: bool = True
+
+
+class BatchDeleteRunsRequest(BaseModel):
+    """Batch cancellation/deletion payload for workflow runs."""
+
+    run_ids: List[str] = Field(..., min_length=1, max_length=100)

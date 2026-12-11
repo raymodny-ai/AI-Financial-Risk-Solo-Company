@@ -82,6 +82,64 @@ def build_risk_graph(
             return "fast_veto"
         return "deep_continue"
 
+    async def dispatch_node(state: Dict[str, Any]) -> Dict[str, Any]:
+        """Department 1.5: LLM triage dispatcher proposing system seats + optional custom specialists."""
+        t0 = time.perf_counter()
+        from app.risk_company.agents.registry import SEAT_REGISTRY
+        from app.risk_company.agents.specialists import (
+            run_dispatch_triage,
+            run_specialist_briefs as default_spec_fn,
+        )
+
+        # If caller injected a custom specialist_fn (e.g. unit test mock) or dispatch already confirmed, skip triage
+        if specialist_fn is not default_spec_fn or (state.get("dispatch_confirmed") and state.get("dispatch_plan")):
+            return {}
+
+        bundle = await asyncio.to_thread(repo.load_bundle_for_state, state)
+        snapshot = QuantSnapshot(**state["quant_snapshot"])
+        rules = RuleEvaluationResult(**state["rule_eval"]) if state.get("rule_eval") else None
+        run_state = {
+            **state,
+            "_snapshot": snapshot,
+            "_bundle": bundle,
+        }
+        seats, custom_specs, dispatch_plan = await run_dispatch_triage(
+            snapshot=snapshot,
+            bundle=bundle,
+            rules=rules,
+            run_state=run_state,
+            router=run_router,
+            reg=SEAT_REGISTRY,
+            enabled_seats=state.get("enabled_seats"),
+            max_custom_specialists=int(state.get("max_custom_specialists", 1)),
+        )
+        dur = round((time.perf_counter() - t0) * 1000, 1)
+        tl = list(state.get("timeline") or [])
+        custom_names = [c.role_name for c in custom_specs]
+        custom_hint = f" + 临时增派[{', '.join(custom_names)}]" if custom_names else ""
+        gate_hint = "（等待创始人确认放行）" if state.get("require_dispatch_confirm") else ""
+        tl.append(
+            {
+                "node": "dispatch_node",
+                "department": "1.5 智能编组调度官",
+                "status": "DONE",
+                "duration_ms": dur,
+                "detail": f"拟派 {len(seats)} 位系统专家{custom_hint}{gate_hint}",
+            }
+        )
+        return {
+            "dispatch_plan": dispatch_plan,
+            "timeline": tl,
+        }
+
+    def route_after_dispatch(state: Dict[str, Any]) -> str:
+        if state.get("require_dispatch_confirm") and not state.get("dispatch_confirmed"):
+            return "await_dispatch"
+        return "run_specialists"
+
+    def dispatch_gate_node(state: Dict[str, Any]) -> Dict[str, Any]:
+        return {}
+
     async def specialists_node(state: Dict[str, Any]) -> Dict[str, Any]:
         t0 = time.perf_counter()
         bundle = await asyncio.to_thread(repo.load_bundle_for_state, state)
@@ -96,8 +154,9 @@ def build_risk_graph(
 
         new_evidences: list = []
         matched_skills: list = list(state.get("matched_skills") or [])
+        dispatch_plan: Dict[str, Any] = dict(state.get("dispatch_plan") or {})
         if specialist_fn is default_spec_fn:
-            briefs, mode, new_evidences, spec_skills = await run_specialist_briefs_with_context(
+            briefs, mode, new_evidences, spec_skills, dispatch_plan = await run_specialist_briefs_with_context(
                 snapshot=snapshot,
                 bundle=bundle,
                 horizon=horizon,
@@ -109,6 +168,9 @@ def build_risk_graph(
                 enabled_tools=state.get("enabled_tools"),
                 max_tool_rounds=int(state.get("max_tool_rounds_per_seat", 2)),
                 max_playbooks=int(state.get("max_playbooks_per_seat", 2)),
+                max_custom_specialists=int(state.get("max_custom_specialists", 1)),
+                preset_dispatch_plan=dispatch_plan or None,
+                return_dispatch=True,
                 state=state,
             )
             matched_skills = list(dict.fromkeys(matched_skills + spec_skills))
@@ -124,19 +186,22 @@ def build_risk_graph(
 
         dur = round((time.perf_counter() - t0) * 1000, 1)
         tl = list(state.get("timeline") or [])
+        custom_cnt = sum(1 for b in briefs if getattr(b, "is_custom", False))
+        custom_hint = f" · 含 {custom_cnt} 位 AI 临时增派" if custom_cnt else ""
         tl.append(
             {
                 "node": "specialists_node",
                 "department": "2. 专项情报分析部",
                 "status": "DONE",
                 "duration_ms": dur,
-                "detail": f"{len(briefs)} 路动态简报完成 ({mode})",
+                "detail": f"{len(briefs)} 路智能编组简报完成{custom_hint} ({mode})",
             }
         )
         modes = list(state.get("dept_llm_modes") or []) + [mode]
         existing_ev = list(state.get("tool_evidence") or [])
         return {
             "specialist_briefs": [b.model_dump(mode="json") for b in briefs],
+            "dispatch_plan": dispatch_plan,
             "tool_evidence": existing_ev + new_evidences,
             "matched_skills": matched_skills,
             "dept_llm_modes": modes,
@@ -297,6 +362,7 @@ def build_risk_graph(
                 "red_vetoes": [v.model_dump(mode="json") for v in rules.red_vetoes],
                 "yellow_alerts": [a.model_dump(mode="json") for a in rules.yellow_alerts],
                 "metrics": {k: m.model_dump(mode="json") for k, m in snap.metrics.items()},
+                "dispatch_plan": state.get("dispatch_plan") or {},
                 "specialist_briefs": briefs,
                 "debate": debate.model_dump(mode="json"),
                 "evidence_catalog": evidence_catalog,
@@ -344,6 +410,8 @@ def build_risk_graph(
 
     graph = StateGraph()
     graph.add_node("quant_node", quant_node)
+    graph.add_node("dispatch_node", dispatch_node)
+    graph.add_node("dispatch_gate", dispatch_gate_node)
     graph.add_node("specialists_node", specialists_node)
     graph.add_node("debate_node", debate_node)
     graph.add_node("risk_provenance_node", risk_provenance_node)
@@ -357,12 +425,21 @@ def build_risk_graph(
         {
             "radar_done": END,
             "fast_veto": "assemble_card_node",
-            "deep_continue": "specialists_node",
+            "deep_continue": "dispatch_node",
         },
     )
+    graph.add_conditional_edges(
+        "dispatch_node",
+        route_after_dispatch,
+        {
+            "await_dispatch": "dispatch_gate",
+            "run_specialists": "specialists_node",
+        },
+    )
+    graph.add_edge("dispatch_gate", "specialists_node")
     graph.add_edge("specialists_node", "debate_node")
     graph.add_edge("debate_node", "risk_provenance_node")
     graph.add_edge("risk_provenance_node", "assemble_card_node")
     graph.add_edge("assemble_card_node", "human_review")
     graph.add_edge("human_review", END)
-    return graph.compile(interrupt_before=["human_review"])
+    return graph.compile(interrupt_before=["dispatch_gate", "human_review"])

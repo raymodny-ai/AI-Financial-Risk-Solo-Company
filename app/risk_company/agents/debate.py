@@ -4,6 +4,11 @@ import json
 import os
 from typing import Any, Dict, List, Optional, Tuple
 
+from app.risk_company.agents.context_compact import (
+    compact_briefs_for_llm,
+    compact_metrics_for_llm,
+    compact_rules_for_llm,
+)
 from app.risk_company.agents.schemas import (
     DebateRound,
     DebateTranscript,
@@ -57,14 +62,15 @@ async def run_bull_advocate(
     sys_prompt = (
         "你是第 3 部门上下文隔离的【做多研究员】。"
         "你只能从安全边际、流动性缓冲与潜在上行催化角度立论，严禁编造任何未提供的指标 ID 或数值。"
+        "请额外评估【仓位与赔率非对称性】：结合当前盈亏比，区分小仓试探与重仓配置在安全边际上的差异。"
         f"{lesson_hint}{skill_block}"
     )
     payload: Dict[str, Any] = {
         "symbol": snapshot.symbol,
         "horizon": horizon.value,
-        "quant_metrics": {k: v.model_dump() for k, v in snapshot.metrics.items()},
-        "rules": rules.model_dump(),
-        "specialist_briefs": [b.model_dump() for b in briefs],
+        "quant_metrics": compact_metrics_for_llm(snapshot),
+        "rules": compact_rules_for_llm(rules),
+        "specialist_briefs": compact_briefs_for_llm(briefs),
     }
     if historical_lessons:
         payload["historical_lessons"] = historical_lessons[:3]
@@ -116,14 +122,15 @@ async def run_bear_advocate(
     sys_prompt = (
         "你是第 3 部门上下文隔离的【红队做空研究员】。"
         "你必须站在最严苛的排雷视角，专注挖掘流动性错配、估值泡沫、高杠杆与组合相关性集中风险，严禁编造数据。"
+        "请额外评估【仓位与赔率非对称性】：明确指出在当前波动与回撤结构下，重仓配置相比小仓试探会如何放大尾部破产风险。"
         f"{lesson_hint}{skill_block}"
     )
     payload: Dict[str, Any] = {
         "symbol": snapshot.symbol,
         "horizon": horizon.value,
-        "quant_metrics": {k: v.model_dump() for k, v in snapshot.metrics.items()},
-        "rules": rules.model_dump(),
-        "specialist_briefs": [b.model_dump() for b in briefs],
+        "quant_metrics": compact_metrics_for_llm(snapshot),
+        "rules": compact_rules_for_llm(rules),
+        "specialist_briefs": compact_briefs_for_llm(briefs),
     }
     if historical_lessons:
         payload["historical_lessons"] = historical_lessons[:3]
@@ -201,15 +208,16 @@ async def run_debate_moderator(
 
     sys_prompt = (
         f"你是第 3 部门【多空对抗辩论主持】。双方研究员已彼此隔离完成独立立论，请围绕 QuantSnapshot 与双边立论，"
-        f"裁决并生成严格 {clamped_rounds} 轮实质性交锋。重点提炼不可调和的核心分歧与下行止损触发器。"
+        f"裁决并生成严格 {clamped_rounds} 轮实质性交锋。重点提炼不可调和的核心分歧、下行止损触发器，"
+        f"并在辩论收敛中显式对比【小仓试探 vs 重仓配置】的仓位与赔率非对称性。"
         f"所有 evidence_refs 必须严格引用已有指标 ID 或 doc_id。{lesson_hint}{skill_block}"
     )
     user_prompt = json.dumps(
         {
             "symbol": snapshot.symbol,
             "horizon": horizon.value,
-            "quant_metrics": {k: v.model_dump() for k, v in snapshot.metrics.items()},
-            "rules": rules.model_dump(),
+            "quant_metrics": compact_metrics_for_llm(snapshot),
+            "rules": compact_rules_for_llm(rules),
             "bull_argument": bull_arg.model_dump(),
             "bear_argument": bear_arg.model_dump(),
             "required_rounds": clamped_rounds,

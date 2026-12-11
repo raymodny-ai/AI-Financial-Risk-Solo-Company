@@ -4,6 +4,7 @@ import { RiskApi } from './api.js';
 import { esc } from './utils.js';
 import { initWorkflowTerminal } from './components/terminal.js';
 import { renderInboxView } from './views/inbox.js';
+import { renderSecretaryView } from './views/secretary.js';
 import { renderRadarView } from './views/radar.js';
 import { renderDeepDiveView } from './views/deepDive.js';
 import { renderArchiveView } from './views/archive.js';
@@ -11,6 +12,7 @@ import { renderSettingsView } from './views/settings.js';
 import { renderLogsView } from './views/logs.js';
 
 const PAGE_META = {
+  secretary: { title: '创始人秘书办公室', sub: '双向大管家 · 实时高管简报、自然语言派活与读写分离安全护栏' },
   inbox: { title: '待审总控台', sub: '1名人类总控 + 5大虚拟AI部门 · 入场前风险体检与终审签发' },
   radar: { title: '观察池与轻量雷达', sub: '日常纯 Python 确定性初筛（0 Token）· 异动一键升级深检' },
   'deep-dive': { title: '点名深度体检', sub: '唤醒 5 部门全流水线（量化 → 4路分析 → 多空辩论 → 三视角溯源）' },
@@ -71,7 +73,13 @@ document.addEventListener('DOMContentLoaded', async () => {
     contentArea.innerHTML = '<div class="loading-state"><div class="spinner"></div><p>加载数据中...</p></div>';
 
     try {
-      if (pageId === 'inbox') {
+      if (pageId === 'secretary') {
+        await renderSecretaryView(contentArea, {
+          onOpenCard: (cardId) => renderPage('inbox', { cardId }),
+          onOpenDeepDive: (prefill) => renderPage('deep-dive', prefill),
+          onRefreshBadge: refreshStatusPill,
+        });
+      } else if (pageId === 'inbox') {
         await renderInboxView(contentArea, {
           selectedCardId: extra.cardId || null,
           onBadgeUpdate: updatePendingBadge,

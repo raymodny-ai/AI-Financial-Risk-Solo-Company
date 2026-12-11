@@ -103,6 +103,7 @@ export async function renderRadarView(container, { onNavigateDeepDive = null, on
             <td class="mono">${premStr}</td>
             <td>
               <div class="actions">
+                <button class="btn btn-secondary btn-sm" data-fetch="${esc(item.symbol)}" data-ac="${esc(item.asset_class)}" title="从外网拉取最新日线行情并缓存到本地 user_feeds/bars/">🌐 拉取</button>
                 <button class="btn btn-primary btn-sm" data-deep="${esc(item.symbol)}" data-ac="${esc(item.asset_class)}" data-hz="${esc(item.horizon_tag)}">深检</button>
                 <button class="btn btn-ghost btn-sm" data-del="${esc(item.symbol)}">移除</button>
               </div>
@@ -144,7 +145,11 @@ export async function renderRadarView(container, { onNavigateDeepDive = null, on
     msgEl.textContent = '正在排队全池 5 部门深度体检...';
     try {
       const res = await RiskApi.runAllDeepDive();
-      msgEl.textContent = `已入队 ${res.queued} 个深度体检任务，请展开右下角日志或稍后查看待审总控台。`;
+      const skippedHint =
+        res.skipped && res.skipped > 0
+          ? `；已自动跳过 ${res.skipped} 个已在执行/排队中的标的（${(res.skipped_symbols || []).join(', ')}）`
+          : '';
+      msgEl.textContent = `已入队 ${res.queued} 个深度体检任务${skippedHint}。请前往“点名深检”或展开右下角日志查看进度。`;
       if (onRefreshBadge) await onRefreshBadge();
     } catch (err) {
       msgEl.textContent = `全池深检启动失败: ${err.message}`;
@@ -170,6 +175,29 @@ export async function renderRadarView(container, { onNavigateDeepDive = null, on
     btn.addEventListener('click', async () => {
       await RiskApi.deleteWatchlist(btn.dataset.del);
       await renderRadarView(container, { onNavigateDeepDive, onRefreshBadge });
+    });
+  });
+
+  tbody.querySelectorAll('[data-fetch]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const sym = btn.dataset.fetch;
+      const ac = btn.dataset.ac || 'STOCK';
+      btn.disabled = true;
+      msgEl.textContent = `正在从外网拉取 ${sym} 最新日线行情并缓存...`;
+      try {
+        const res = await RiskApi.fetchFeed({ symbol: sym, asset_class: ac, force: true });
+        if (res.fetched) {
+          msgEl.textContent = `${sym} 拉取成功（来源: ${res.source}，共 ${res.rows} 条日线，最新 ${res.last_bar_date || '--'}），正在刷新雷达指标...`;
+          await RiskApi.runRadar({ symbols: [sym] });
+          await renderRadarView(container, { onNavigateDeepDive, onRefreshBadge });
+        } else {
+          msgEl.textContent = `${sym} 未拉取到新行情（原因: ${res.reason || '上游不可用或代码不存在'}）。`;
+          btn.disabled = false;
+        }
+      } catch (err) {
+        msgEl.textContent = `${sym} 行情拉取失败: ${err.message}`;
+        btn.disabled = false;
+      }
     });
   });
 

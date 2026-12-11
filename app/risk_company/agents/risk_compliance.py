@@ -2,6 +2,13 @@
 import json
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from app.risk_company.agents.context_compact import (
+    compact_briefs_for_llm,
+    compact_debate_for_llm,
+    compact_metrics_for_llm,
+    compact_rules_for_llm,
+    compact_tool_evidence_for_llm,
+)
 from app.risk_company.agents.schemas import (
     ClaimRef,
     DebateTranscript,
@@ -362,6 +369,16 @@ async def run_risk_and_provenance(
             str(l.get("lesson_text", ""))[:120] for l in historical_lessons[:3]
         )
 
+    portfolio_hint = ""
+    max_corr = snapshot.get_value("Q-PORT-MAX-CORR")
+    same_cls_cnt = snapshot.get_value("Q-PORT-SAME-CLASS-CNT")
+    most_corr_sym = snapshot.most_correlated_symbol or "现有高相关持仓"
+    if (max_corr is not None and max_corr >= 0.65) or (same_cls_cnt is not None and same_cls_cnt >= 2):
+        portfolio_hint = (
+            f"\n【组合级风控要求】当前标的与现有持仓最大相关性={max_corr}（最相关：{most_corr_sym}），"
+            f"同资产类别已持仓={same_cls_cnt}只。必须在 executive_summary 或视角理由中明确给出“减仓对冲 / 替代 {most_corr_sym} 等已有持仓”的组合级操作建议。"
+        )
+
     tool_ref_rule = (
         "若 cited_values 引用工具证据的数值，键名必须使用 'doc_id.指标名'（见 valid_tool_metric_keys），严禁仅写 doc_id 本身；每条 claim 请简明扼要（3-5条即可）。"
     )
@@ -369,20 +386,20 @@ async def run_risk_and_provenance(
         "你是第 4 部门【红队独立风控评审 (Conservative)】。"
         "你只关注极端下行风险、尾部亏损、流动性枯竭与规则漏洞，禁止与进攻视角折中妥协。"
         f"请输出 perspectives=[conservative]、executive_summary 与非空 claims（每条必须附合法 evidence_refs 与 cited_values）。{tool_ref_rule}"
-        f"{lesson_hint}"
+        f"{portfolio_hint}{lesson_hint}"
     )
     na_sys_prompt = (
         "你是第 4 部门【收益风险平衡与进取评估 (Neutral & Aggressive)】。"
         "请分别从 中性(neutral) 与 进取(aggressive) 两个视角综合评估赔率与缓冲，严禁编造不存在的指标 ID 或数字。"
         f"请输出 perspectives=[neutral, aggressive]、executive_summary 与非空 claims。{tool_ref_rule}"
-        f"{lesson_hint}"
+        f"{portfolio_hint}{lesson_hint}"
     )
     payload: Dict[str, Any] = {
         "symbol": snapshot.symbol,
         "horizon": horizon.value,
         "forced_high_red": rules.forced_high_red,
-        "rules": rules.model_dump(),
-        "quant_metrics": {k: v.model_dump() for k, v in snapshot.metrics.items()},
+        "rules": compact_rules_for_llm(rules),
+        "quant_metrics": compact_metrics_for_llm(snapshot),
         "valid_doc_ids": [e.doc_id for e in (bundle.events + bundle.macro_events)] + [str(t.get("doc_id")) for t in (tool_evidence or []) if t.get("doc_id")],
         "valid_tool_metric_keys": [
             f"{t['doc_id']}.{mk}"
@@ -390,11 +407,11 @@ async def run_risk_and_provenance(
             if t.get("doc_id")
             for mk in (t.get("metrics") or {})
         ],
-        "debate": debate.model_dump(),
-        "briefs": [b.model_dump() for b in briefs],
+        "debate": compact_debate_for_llm(debate),
+        "briefs": compact_briefs_for_llm(briefs),
     }
     if tool_evidence:
-        payload["tool_evidence"] = tool_evidence
+        payload["tool_evidence"] = compact_tool_evidence_for_llm(tool_evidence)
     if historical_lessons:
         payload["historical_lessons"] = historical_lessons[:3]
 

@@ -20,6 +20,10 @@ class RiskWorkflowState(TypedDict, total=False):
     enabled_tools: List[str]
     max_tool_rounds_per_seat: int
     max_playbooks_per_seat: int
+    max_custom_specialists: int
+    require_dispatch_confirm: bool
+    dispatch_confirmed: bool
+    dispatch_plan: Dict[str, Any]
     matched_skills: List[str]
     tool_evidence: List[Dict[str, Any]]
     extension_telemetry: List[Dict[str, Any]]

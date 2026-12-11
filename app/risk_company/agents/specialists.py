@@ -6,8 +6,13 @@ import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from app.risk_company.agents.base import AgentSeat
+from app.risk_company.agents.context_compact import compact_metrics_for_llm, compact_rules_for_llm
 from app.risk_company.agents.registry import SEAT_REGISTRY, register_seat
-from app.risk_company.agents.schemas import SpecialistReport
+from app.risk_company.agents.schemas import (
+    CustomSpecialistSpec,
+    DispatchPlan,
+    SpecialistReport,
+)
 from app.risk_company.data_providers.schemas import (
     AssetClass,
     HorizonTag,
@@ -39,16 +44,17 @@ def _bundle_from_state(state: Dict[str, Any]) -> Optional[MarketDataBundle]:
 
 
 def _text_blob_from_state(state: Dict[str, Any]) -> str:
+    """Collect ticker-specific text only (exclude global macro_events to avoid false cross-asset triggers)."""
     bundle = _bundle_from_state(state)
     parts: List[str] = [str(state.get("focus_note") or "")]
     if bundle is not None:
         parts.extend([bundle.metadata.name or "", bundle.metadata.sector or "", bundle.metadata.structure_type or ""])
-        for ev in bundle.events + bundle.macro_events:
+        for ev in bundle.events:
             parts.extend([ev.title, ev.summary])
     else:
         bmeta = state.get("bundle_meta") or {}
         parts.extend([str(bmeta.get("name") or ""), str(bmeta.get("sector") or ""), str(bmeta.get("structure_type") or "")])
-        for ev in (bmeta.get("events") or []) + (bmeta.get("macro_events") or []):
+        for ev in (bmeta.get("events") or []):
             parts.extend([str(ev.get("title") or ""), str(ev.get("summary") or "")])
     return " ".join(parts).lower()
 
@@ -359,6 +365,204 @@ def _active_rule_ids(rules: Optional[RuleEvaluationResult], state: Optional[Dict
     return [t.get("rule_id", "") for t in (re.get("red_vetoes") or []) + (re.get("yellow_alerts") or []) if t.get("rule_id")]
 
 
+SEAT_ROLE_DESCRIPTIONS: Dict[str, str] = {
+    "macro_specialist": "宏观利率、美元、通胀预期、美股大盘联动与跨资产避险传导",
+    "stock_specialist": "美股个股财报事件、估值与负债、波动率、流动性及大盘相关性",
+    "etf_specialist": "美股ETF成分集中度(CR10)、折溢价、流动性与跟踪结构风险",
+    "pm_etf_specialist": "黄金/白银等贵金属ETF、实际利率相关性、杠杆损耗与实物/期货结构风险",
+    "options_tail_specialist": "高波动标的尾部肥尾风险、极端回撤、跳空缺口与期权对冲视角",
+}
+
+
+async def run_dispatch_triage(
+    snapshot: QuantSnapshot,
+    bundle: MarketDataBundle,
+    rules: Optional[RuleEvaluationResult],
+    run_state: Dict[str, Any],
+    router: LLMRouter,
+    reg: Any,
+    enabled_seats: Optional[Sequence[str]],
+    max_custom_specialists: int = 1,
+) -> Tuple[List[AgentSeat], List[CustomSpecialistSpec], Dict[str, Any]]:
+    """Use a fast LLM dispatcher (after Dept 1) to pick required system seats + optional ad-hoc specialists."""
+    all_seats = reg.list_seats(department="specialists")
+    if enabled_seats is not None:
+        enabled_set = set(enabled_seats)
+        available_seats = [s for s in all_seats if s.seat_id in enabled_set]
+    else:
+        available_seats = [s for s in all_seats if s.default_enabled]
+
+    deterministic_seats = reg.select_seats(run_state, enabled_seats=enabled_seats, department="specialists")
+    det_ids = [s.seat_id for s in deterministic_seats]
+    max_custom = max(0, min(2, int(max_custom_specialists)))
+
+    if not router.is_live_configured() or not available_seats:
+        return (
+            deterministic_seats,
+            [],
+            {
+                "source": "deterministic_fallback",
+                "selected_seats": det_ids,
+                "custom_specialists": [],
+                "rationale": "离线/确定性规则编组（按标的类别与专属事件精准匹配）。",
+            },
+        )
+
+    seat_catalog = [
+        {
+            "seat_id": s.seat_id,
+            "name": s.display_name,
+            "specialty": SEAT_ROLE_DESCRIPTIONS.get(s.seat_id, s.display_name),
+        }
+        for s in available_seats
+    ]
+    custom_instruction = (
+        f"此外，请判断：除了上述系统自带专家外，针对该标的独特的行业/商业模式/结构风险，"
+        f"是否还需要临时增派 0~{max_custom} 位额外的专项专家（例如半导体资本开支周期专家、医药临床审批专家等）。"
+        f"仅当系统专家确实覆盖不足时才增派（常规宽基ETF可返回空列表），最多 {max_custom} 位。"
+        if max_custom > 0
+        else "本次已关闭临时专家增派，custom_specialists 必须返回空列表 []。"
+    )
+    lessons = run_state.get("historical_lessons") or []
+    lesson_hint = ""
+    if lessons:
+        lesson_hint = "\n【历史误判警示】：" + "；".join(str(l.get("lesson_text", ""))[:100] for l in lessons[:3])
+
+    sys_prompt = (
+        "你是 1 人 AI 风控公司的【第 1→2 部门总调度官】。"
+        "请根据第 1 部门量化快照、规则初筛与标的画像，从 available_seats 中精准挑选本次最必要的 1~3 位系统专家（无关品类坚决不选，例如纯科技股不要选贵金属专家）。"
+        f"{custom_instruction}"
+        "严禁编造不存在的 seat_id。"
+        f"{lesson_hint}"
+    )
+    user_payload = {
+        "symbol": snapshot.symbol,
+        "name": bundle.metadata.name or snapshot.symbol,
+        "asset_class": snapshot.asset_class.value,
+        "sector": bundle.metadata.sector or "",
+        "structure_type": bundle.metadata.structure_type or "",
+        "horizon": snapshot.horizon.value,
+        "focus_note": str(run_state.get("focus_note") or ""),
+        "quant_metrics": compact_metrics_for_llm(snapshot),
+        "rules": compact_rules_for_llm(rules),
+        "ticker_events": [
+            {"doc_id": e.doc_id, "title": e.title} for e in bundle.events[:5]
+        ],
+        "available_seats": seat_catalog,
+    }
+
+    def _fallback_plan() -> DispatchPlan:
+        return DispatchPlan(
+            selected_seats=det_ids,
+            custom_specialists=[],
+            rationale="回退确定性编组规则。",
+        )
+
+    plan, dispatch_mode = await router.generate_structured(
+        tier=ModelTier.FAST,
+        system_prompt=sys_prompt,
+        user_prompt=json.dumps(user_payload, ensure_ascii=False),
+        schema_cls=DispatchPlan,
+        fallback_fn=_fallback_plan,
+    )
+
+    if dispatch_mode != "LIVE":
+        return (
+            deterministic_seats,
+            [],
+            {
+                "source": "deterministic_fallback",
+                "selected_seats": det_ids,
+                "custom_specialists": [],
+                "rationale": plan.rationale or "调度模型不可用，已回退确定性规则编组。",
+            },
+        )
+
+    seat_by_id = {s.seat_id: s for s in available_seats}
+    chosen_ids: List[str] = []
+    for sid in plan.selected_seats:
+        if sid in seat_by_id and sid not in chosen_ids:
+            chosen_ids.append(sid)
+    if not chosen_ids:
+        chosen_ids = det_ids
+
+    chosen_seats = [seat_by_id[sid] for sid in chosen_ids if sid in seat_by_id][:3]
+    custom_specs = list(plan.custom_specialists)[:max_custom] if max_custom > 0 else []
+
+    logger.info(
+        "LLM Dispatch completed (symbol=%s, selected_seats=%s, custom_specialists=%s)",
+        snapshot.symbol,
+        [s.seat_id for s in chosen_seats],
+        [c.role_name for c in custom_specs],
+    )
+    return (
+        chosen_seats,
+        custom_specs,
+        {
+            "source": "llm_dispatch",
+            "selected_seats": [s.seat_id for s in chosen_seats],
+            "custom_specialists": [c.model_dump() for c in custom_specs],
+            "rationale": plan.rationale,
+        },
+    )
+
+
+async def run_custom_specialist(
+    spec: CustomSpecialistSpec,
+    snapshot: QuantSnapshot,
+    bundle: MarketDataBundle,
+    run_state: Dict[str, Any],
+    router: LLMRouter,
+) -> Tuple[SpecialistReport, str]:
+    """Execute a single-turn ad-hoc custom specialist proposed by the LLM dispatcher."""
+    refs = _valid_metric_refs(snapshot, ["Q-GEN-VOL20", "Q-GEN-MDD", "Q-GEN-VAR95", "Q-GEN-ADV20"])
+
+    def _fallback() -> SpecialistReport:
+        return SpecialistReport(
+            department_role=spec.role_name,
+            focus_mode="CUSTOM",
+            is_custom=True,
+            summary=f"[{spec.role_name}] 聚焦核查：{spec.focus_area}（当前为规则兜底摘要）。",
+            key_risks=[spec.focus_area],
+            buffers=["请结合量化波动率与成交额指标评估安全边际。"],
+            key_assumptions=["离线兜底模式未展开深度行业推演。"],
+            evidence_refs=refs,
+        )
+
+    lessons = run_state.get("historical_lessons") or []
+    lesson_hint = ""
+    if lessons:
+        lesson_hint = "\n【历史误判警示】：" + "；".join(str(l.get("lesson_text", ""))[:100] for l in lessons[:3])
+
+    sys_prompt = (
+        f"你是第 2 部门由总调度官临时增派的【{spec.role_name}】（执行深度：CUSTOM）。"
+        f"你的专属任务：{spec.focus_area}。"
+        "请给出精炼、直击要害的风险排雷简报（summary 控制在 180 字内，key_risks 最多 3 条，buffers 最多 2 条）。"
+        "严禁编造任何未提供的指标 ID 或数值；evidence_refs 每项只能填纯 ID（如 \"Q-GEN-VOL20\"），严禁写成 \"ID=数值\" 形式。"
+        f"{lesson_hint}"
+    )
+    user_payload = {
+        "symbol": snapshot.symbol,
+        "name": bundle.metadata.name or snapshot.symbol,
+        "asset_class": snapshot.asset_class.value,
+        "horizon": snapshot.horizon.value,
+        "focus_note": str(run_state.get("focus_note") or ""),
+        "quant_metrics": compact_metrics_for_llm(snapshot),
+        "events": [{"doc_id": e.doc_id, "title": e.title, "summary": e.summary[:160]} for e in bundle.events[:6]],
+    }
+    report, mode = await router.generate_structured(
+        tier=ModelTier.FAST,
+        system_prompt=sys_prompt,
+        user_prompt=json.dumps(user_payload, ensure_ascii=False),
+        schema_cls=SpecialistReport,
+        fallback_fn=_fallback,
+    )
+    report.department_role = spec.role_name
+    report.focus_mode = "CUSTOM"
+    report.is_custom = True
+    return report, mode
+
+
 async def run_specialist_briefs_with_context(
     snapshot: QuantSnapshot,
     bundle: MarketDataBundle,
@@ -372,10 +576,13 @@ async def run_specialist_briefs_with_context(
     enabled_tools: Optional[Sequence[str]] = None,
     max_tool_rounds: int = 2,
     max_playbooks: int = 2,
+    max_custom_specialists: int = 1,
+    preset_dispatch_plan: Optional[Dict[str, Any]] = None,
+    return_dispatch: bool = False,
     state: Optional[Dict[str, Any]] = None,
     seat_registry=None,
-) -> Tuple[List[SpecialistReport], str, List[Dict[str, Any]], List[str]]:
-    """Run active Department 2 AgentSeats concurrently with matched Playbooks and allowed ReadOnlyTools."""
+) -> Any:
+    """Run LLM-dispatched Department 2 AgentSeats + optional ad-hoc custom specialists."""
     reg = seat_registry or SEAT_REGISTRY
     run_state: Dict[str, Any] = {
         **(state or {}),
@@ -388,8 +595,30 @@ async def run_specialist_briefs_with_context(
         "_snapshot": snapshot,
         "_bundle": bundle,
     }
-    seats = reg.select_seats(run_state, enabled_seats=enabled_seats, department="specialists")
-    if not seats:
+    if preset_dispatch_plan and isinstance(preset_dispatch_plan, dict) and (
+        preset_dispatch_plan.get("selected_seats") or preset_dispatch_plan.get("custom_specialists")
+    ):
+        all_seats = {s.seat_id: s for s in reg.list_seats(department="specialists")}
+        seats = [all_seats[sid] for sid in preset_dispatch_plan.get("selected_seats", []) if sid in all_seats]
+        custom_specs = [
+            CustomSpecialistSpec(**c) if isinstance(c, dict) else c
+            for c in (preset_dispatch_plan.get("custom_specialists") or [])
+        ]
+        dispatch_plan = dict(preset_dispatch_plan)
+    else:
+        seats, custom_specs, dispatch_plan = await run_dispatch_triage(
+            snapshot=snapshot,
+            bundle=bundle,
+            rules=rules,
+            run_state=run_state,
+            router=router,
+            reg=reg,
+            enabled_seats=enabled_seats,
+            max_custom_specialists=max_custom_specialists,
+        )
+    if not seats and not custom_specs:
+        if return_dispatch:
+            return [], "RULE_BASED_FALLBACK", [], [], dispatch_plan
         return [], "RULE_BASED_FALLBACK", [], []
 
     # Optional Phase 2 Playbook matching (gracefully no-op before loader exists)
@@ -418,16 +647,18 @@ async def run_specialist_briefs_with_context(
     except ImportError:
         pass
 
-    # Dynamic call budget guard for extensible seats + tool loops
+    # Dynamic call budget guard for dispatcher + extensible seats + custom specialists + tool loops
     hard_cap = max(router.max_calls_per_run, 14)
-    dynamic_budget = min(max(hard_cap, 24), 4 + len(seats) * (1 + max(0, max_tool_rounds)))
+    dynamic_budget = min(max(hard_cap, 24), 6 + len(seats) * (1 + max(0, max_tool_rounds)) + len(custom_specs))
     if dynamic_budget > router.max_calls_per_run:
         router.max_calls_per_run = dynamic_budget
 
     async def _run_seat(seat: AgentSeat) -> Tuple[SpecialistReport, str, List[Dict[str, Any]]]:
         t0 = time.perf_counter()
         seat_tools: List[Any] = []
-        if tool_registry is not None and enabled_tools is not None and seat.allowed_tools:
+        focus_mode = seat.resolve_focus_mode(run_state) if hasattr(seat, "resolve_focus_mode") else "FULL"
+        # Skip heavy multi-round tool loops for LIGHT_CROSS guest seats to keep latency tight
+        if focus_mode != "LIGHT_CROSS" and tool_registry is not None and enabled_tools is not None and seat.allowed_tools:
             seat_tools = tool_registry.resolve_for_seat(seat.allowed_tools, enabled_tools)
         report, mode, evidences = await seat.execute(
             run_state,
@@ -447,7 +678,20 @@ async def run_specialist_briefs_with_context(
         )
         return report, mode, evidences
 
-    results = await asyncio.gather(*[_run_seat(seat) for seat in seats])
+    async def _run_custom(spec: CustomSpecialistSpec) -> Tuple[SpecialistReport, str, List[Dict[str, Any]]]:
+        t0 = time.perf_counter()
+        report, mode = await run_custom_specialist(spec, snapshot, bundle, run_state, router)
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        logger.info(
+            "Custom specialist completed (role=%s, mode=%s, elapsed_ms=%.1f)",
+            spec.role_name,
+            mode,
+            elapsed_ms,
+        )
+        return report, mode, []
+
+    tasks = [_run_seat(seat) for seat in seats] + [_run_custom(spec) for spec in custom_specs]
+    results = await asyncio.gather(*tasks)
     reports = [r[0] for r in results]
     modes = {r[1] for r in results}
     all_evidences: List[Dict[str, Any]] = []
@@ -460,6 +704,8 @@ async def run_specialist_briefs_with_context(
         overall_mode = "PARTIAL_FALLBACK"
     else:
         overall_mode = "RULE_BASED_FALLBACK"
+    if return_dispatch:
+        return reports, overall_mode, all_evidences, matched_skill_ids, dispatch_plan
     return reports, overall_mode, all_evidences, matched_skill_ids
 
 
