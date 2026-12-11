@@ -178,7 +178,7 @@ class PmEtfSpecialistSeat(_CoreSpecialistSeat):
     display_name = "贵金属专职Agent"
     primary_asset_class = AssetClass.PM_ETF
     cross_flag_key = "pm_light"
-    allowed_tools = ("macro_calendar_lookup",)
+    allowed_tools = ("macro_calendar_lookup", "pm_regime_diagnostics")
 
     def fallback(self, state: Dict[str, Any]) -> SpecialistReport:
         snap = _snapshot_from_state(state)
@@ -187,21 +187,33 @@ class PmEtfSpecialistSeat(_CoreSpecialistSeat):
         horizon_cn = "中长线[配置]" if snap.horizon == HorizonTag.ALLOCATION else "短周期[波段]"
         event_ids = [e.doc_id for e in bundle.events[:2]] if bundle else []
         struct_type = bundle.metadata.structure_type if bundle else None
-        refs = _valid_metric_refs(snap, ["Q-PM-TIPS-CORR60", "Q-PM-GSR", "Q-PM-PREM", "Q-GEN-VOL20"]) + event_ids[:1]
+        refs = _valid_metric_refs(
+            snap,
+            ["Q-PM-TIPS-CORR60", "Q-PM-DXY-CORR60", "Q-PM-GSR", "Q-PM-GSR-Z60", "Q-PM-VOL-SPIKE", "Q-PM-PREM", "Q-GEN-VOL20"],
+        ) + event_ids[:1]
         risks = []
         if struct_type == "LEVERAGED":
             risks.append("标的使用杠杆/衍生品结构，存在长期波动率损耗与每日再平衡偏离。")
+        elif struct_type == "FUTURES":
+            risks.append("标的为期货型贵金属 ETF，须严密监控升水展期年化损耗。")
         if snap.get_value("Q-PM-HAVEN-BREAKDOWN") == 1.0:
             risks.append("与美股 SPY 60日相关性转正(>0.4)，避险对冲属性阶段性减弱。")
+        gsr_z = snap.get_value("Q-PM-GSR-Z60")
+        if gsr_z is not None and abs(gsr_z) >= 2.0:
+            risks.append(f"金银比 60日 Z-Score={gsr_z:.2f} 处于极端偏离区间，警惕均值回归与金银轮动回撤。")
+        vol_spike = snap.get_value("Q-PM-VOL-SPIKE")
+        ma20_dev = snap.get_value("Q-TECH-MA20-DEV")
+        if (vol_spike is not None and vol_spike >= 1.8) or (ma20_dev is not None and ma20_dev >= 8.0):
+            risks.append(f"短期脉冲过热（20日乖离={ma20_dev}% · 5D/60D波动突增={vol_spike}x），严防避险情绪退潮后急跌。")
         if not risks:
-            risks.append(f"贵金属维度({horizon_cn})需持续关注实际利率变化与资金流向。")
+            risks.append(f"贵金属维度({horizon_cn})需持续关注实际利率、美元指数与央行购金/地缘避险溢价切换。")
         return SpecialistReport(
             department_role=self.display_name,
             focus_mode=focus_mode,
-            summary=f"[{focus_mode}] 从贵金属与避险视角评估 {snap.symbol}（当前结构：{struct_type or '参考对照'}）。",
+            summary=f"[{focus_mode}] 从贵金属宏观驱动、金银比与结构风险视角评估 {snap.symbol}（底层结构：{struct_type or '参考对照'}）。",
             key_risks=risks,
-            buffers=["参考黄金/白银比与实际利率联动指标作为对冲锚点。"],
-            key_assumptions=["假设后续美债实际利率与美元未出现单边极端飙升。"],
+            buffers=["结合金银比 (Q-PM-GSR)、实际利率相关性 (Q-PM-TIPS-CORR60) 与 20日均线偏离度设置动态止损锚点。"],
+            key_assumptions=["假设美债实际利率与美元未出现单边极端飙升，且实物交割/套利机制正常运行。"],
             evidence_refs=refs or ["Q-GEN-VOL20"],
         )
 
@@ -369,7 +381,7 @@ SEAT_ROLE_DESCRIPTIONS: Dict[str, str] = {
     "macro_specialist": "宏观利率、美元、通胀预期、美股大盘联动与跨资产避险传导",
     "stock_specialist": "美股个股财报事件、估值与负债、波动率、流动性及大盘相关性",
     "etf_specialist": "美股ETF成分集中度(CR10)、折溢价、流动性与跟踪结构风险",
-    "pm_etf_specialist": "黄金/白银等贵金属ETF、实际利率相关性、杠杆损耗与实物/期货结构风险",
+    "pm_etf_specialist": "黄金/白银等贵金属ETF专项：实际利率与去美元化驱动拆解、金银比均值回归、脉冲过热监测与实物/期货/杠杆结构排雷",
     "options_tail_specialist": "高波动标的尾部肥尾风险、极端回撤、跳空缺口与期权对冲视角",
 }
 

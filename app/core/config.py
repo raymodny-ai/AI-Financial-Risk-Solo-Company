@@ -26,10 +26,14 @@ class Settings(BaseSettings):
     market_fetch_range: str = "2y"
     market_fetch_cooldown_seconds: int = 900
 
-    # Founder Secretary IM Push Webhooks (WeCom / DingTalk)
+    # Founder Secretary IM Push Webhooks (WeCom / DingTalk / Feishu)
     wecom_webhook_url: str = ""
     dingtalk_webhook_url: str = ""
     dingtalk_webhook_secret: str = ""
+    feishu_app_id: str = ""
+    feishu_app_secret: str = ""
+    feishu_receive_id: str = ""
+    feishu_receive_id_type: str = "chat_id"
 
     # Single-user security (for 24h NAS deployment)
     desk_password: str = ""

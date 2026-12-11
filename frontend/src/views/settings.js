@@ -200,6 +200,22 @@ export async function renderSettingsView(container) {
         <input id="n-dingtalk" class="input" placeholder="https://oapi.dingtalk.com/robot/send?access_token=..." value="${esc(notifCfg.dingtalk_webhook_url || '')}" />
         <label class="muted">钉钉加签密钥 Secret（可选，以 SEC 开头）</label>
         <input id="n-ding-secret" type="password" class="input" placeholder="SEC..." value="${esc(notifCfg.dingtalk_webhook_secret || '')}" />
+        <hr style="border:none;border-top:1px solid var(--color-border);margin:8px 0;" />
+        <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;">
+          <input id="n-feishu-enabled" type="checkbox" ${notifCfg.feishu_enabled ? 'checked' : ''} />
+          <strong>启用飞书自建应用机器人（交互式卡片 + 长连接双向指令）</strong>
+        </label>
+        <div class="inline-form">
+          <input id="n-feishu-id" class="input" placeholder="飞书 App ID (cli_xxx)" value="${esc(notifCfg.feishu_app_id || '')}" style="flex:1;" />
+          <input id="n-feishu-secret" type="password" class="input" placeholder="飞书 App Secret" value="${esc(notifCfg.feishu_app_secret || '')}" style="flex:1;" />
+        </div>
+        <div class="inline-form">
+          <input id="n-feishu-recv" class="input" placeholder="接收对象 ID (群 chat_id 如 oc_xxx 或用户 open_id 如 ou_xxx)" value="${esc(notifCfg.feishu_receive_id || '')}" style="flex:2;" />
+          <select id="n-feishu-recv-type" class="select" style="flex:1;">
+            <option value="chat_id" ${(notifCfg.feishu_receive_id_type || 'chat_id') === 'chat_id' ? 'selected' : ''}>群聊 (chat_id)</option>
+            <option value="open_id" ${notifCfg.feishu_receive_id_type === 'open_id' ? 'selected' : ''}>私聊创始人 (open_id)</option>
+          </select>
+        </div>
         <div class="inline-form">
           <label class="muted" style="display:inline-flex;align-items:center;gap:6px;">
             <input id="n-on-dispatch" type="checkbox" ${notifCfg.notify_on_dispatch_gate !== false ? 'checked' : ''} /> 编组待确认时推送
@@ -304,6 +320,11 @@ export async function renderSettingsView(container) {
         wecom_webhook_url: (container.querySelector('#n-wecom')?.value || '').trim(),
         dingtalk_webhook_url: (container.querySelector('#n-dingtalk')?.value || '').trim(),
         dingtalk_webhook_secret: (container.querySelector('#n-ding-secret')?.value || '').trim(),
+        feishu_enabled: Boolean(container.querySelector('#n-feishu-enabled')?.checked),
+        feishu_app_id: (container.querySelector('#n-feishu-id')?.value || '').trim(),
+        feishu_app_secret: (container.querySelector('#n-feishu-secret')?.value || '').trim(),
+        feishu_receive_id: (container.querySelector('#n-feishu-recv')?.value || '').trim(),
+        feishu_receive_id_type: container.querySelector('#n-feishu-recv-type')?.value || 'chat_id',
         notify_on_dispatch_gate: Boolean(container.querySelector('#n-on-dispatch')?.checked),
         notify_on_pending_card: Boolean(container.querySelector('#n-on-card')?.checked),
         notify_on_radar_alert: Boolean(container.querySelector('#n-on-radar')?.checked),

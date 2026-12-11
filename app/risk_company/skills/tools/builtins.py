@@ -116,5 +116,88 @@ class PortfolioCorrCheckTool(ReadOnlyTool):
         )
 
 
+class PmRegimeArgs(BaseModel):
+    """Arguments for pm_regime_diagnostics tool."""
+
+    include_structure_check: bool = Field(default=True, description="是否包含底层实物/期货/杠杆结构风险诊断")
+
+
+class PmRegimeDiagnosticsTool(ReadOnlyTool):
+    """Deterministic regime classifier for Precious Metals ETFs (real rates vs de-dollarization vs pulse overheat)."""
+
+    name = "pm_regime_diagnostics"
+    description = "只读诊断贵金属 ETF 当前宏观驱动 Regime（实际利率主导/去美元化避险/白银工业高波/脉冲过热）及金银比均值回归状态。"
+    args_schema = PmRegimeArgs
+    timeout_sec = 5.0
+    cache_ttl_sec = 900
+
+    async def run(self, args: PmRegimeArgs, state: Dict[str, Any]) -> ToolEvidence:
+        sym = str(state.get("symbol") or "UNKNOWN").upper()
+        snap = state.get("quant_snapshot") or {}
+        md = snap.get("metrics") or {}
+        bmeta = state.get("bundle_meta") or {}
+        bundle = state.get("_bundle")
+        struct = (
+            (bundle.metadata.structure_type or "PHYSICAL")
+            if bundle is not None
+            else str(bmeta.get("structure_type") or "PHYSICAL")
+        ).upper()
+
+        def _val(mid: str):
+            v = (md.get(mid) or {}).get("value")
+            return float(v) if v is not None else None
+
+        tips_corr = _val("Q-PM-TIPS-CORR60")
+        dxy_corr = _val("Q-PM-DXY-CORR60")
+        gsr = _val("Q-PM-GSR")
+        gsr_z60 = _val("Q-PM-GSR-Z60")
+        vol_spike = _val("Q-PM-VOL-SPIKE")
+        vol_ratio = _val("Q-PM-VOL-RATIO-GLD")
+        ma20_dev = _val("Q-TECH-MA20-DEV")
+        haven_brk = _val("Q-PM-HAVEN-BREAKDOWN")
+
+        if (ma20_dev is not None and ma20_dev >= 8.0) or (vol_spike is not None and vol_spike >= 1.8):
+            regime = "PULSE_OVERHEAT_REVERSION"
+            regime_cn = "脉冲过热/警惕均值回归"
+        elif vol_ratio is not None and vol_ratio >= 1.4:
+            regime = "SILVER_INDUSTRIAL_HIGH_VOL"
+            regime_cn = "白银工业属性高波放大"
+        elif tips_corr is not None and tips_corr <= -0.45:
+            regime = "REAL_RATE_DRIVEN"
+            regime_cn = "实际利率主导"
+        elif (tips_corr is not None and tips_corr > -0.2) and (dxy_corr is None or dxy_corr > -0.2):
+            regime = "SAFE_HAVEN_DE_DOLLAR"
+            regime_cn = "央行购金/去美元化避险脱钩驱动"
+        else:
+            regime = "BALANCED_PM"
+            regime_cn = "多因子均衡态"
+
+        out_metrics: Dict[str, float] = {}
+        for k, v in (
+            ("gsr", gsr),
+            ("gsr_z60", gsr_z60),
+            ("vol_spike", vol_spike),
+            ("ma20_dev", ma20_dev),
+            ("tips_corr", tips_corr),
+            ("dxy_corr", dxy_corr),
+        ):
+            if v is not None:
+                out_metrics[k] = round(v, 4)
+
+        struct_note = f"底层结构={struct}" if args.include_structure_check else ""
+        haven_note = "；⚠️对SPY相关性>0.4存在避险失效迹象" if haven_brk == 1.0 else ""
+        return ToolEvidence(
+            doc_id=f"tool:pm_regime_diagnostics:{sym}",
+            tool_name=self.name,
+            summary=(
+                f"{sym} 贵金属驱动诊断：{regime_cn} ({regime})；"
+                f"金银比={gsr if gsr is not None else '--'} (Z60={gsr_z60 if gsr_z60 is not None else '--'})，"
+                f"5D/60D波动突增={vol_spike if vol_spike is not None else '--'}x，{struct_note}{haven_note}。"
+            ),
+            metrics=out_metrics,
+        )
+
+
 TOOL_REGISTRY.register(MacroCalendarLookupTool())
 TOOL_REGISTRY.register(PortfolioCorrCheckTool())
+TOOL_REGISTRY.register(PmRegimeDiagnosticsTool())

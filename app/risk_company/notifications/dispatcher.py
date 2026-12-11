@@ -90,11 +90,20 @@ def default_notifications_config() -> Dict[str, Any]:
     wecom = (getattr(settings, "wecom_webhook_url", "") or "").strip()
     ding = (getattr(settings, "dingtalk_webhook_url", "") or "").strip()
     ding_sec = (getattr(settings, "dingtalk_webhook_secret", "") or "").strip()
+    feishu_id = (getattr(settings, "feishu_app_id", "") or "").strip()
+    feishu_sec = (getattr(settings, "feishu_app_secret", "") or "").strip()
+    feishu_recv = (getattr(settings, "feishu_receive_id", "") or "").strip()
+    feishu_recv_type = (getattr(settings, "feishu_receive_id_type", "chat_id") or "chat_id").strip()
     return {
-        "enabled": bool(wecom or ding),
+        "enabled": bool(wecom or ding or (feishu_id and feishu_sec and feishu_recv)),
         "wecom_webhook_url": wecom,
         "dingtalk_webhook_url": ding,
         "dingtalk_webhook_secret": ding_sec,
+        "feishu_enabled": bool(feishu_id and feishu_sec and feishu_recv),
+        "feishu_app_id": feishu_id,
+        "feishu_app_secret": feishu_sec,
+        "feishu_receive_id": feishu_recv,
+        "feishu_receive_id_type": feishu_recv_type,
         "notify_on_dispatch_gate": True,
         "notify_on_pending_card": True,
         "notify_on_radar_alert": True,
@@ -108,13 +117,22 @@ def load_notifications_config(db: Session) -> Dict[str, Any]:
         val = row.config_value
         for key in (
             "enabled",
+            "feishu_enabled",
             "notify_on_dispatch_gate",
             "notify_on_pending_card",
             "notify_on_radar_alert",
         ):
             if val.get(key) is not None:
                 base[key] = bool(val[key])
-        for key in ("wecom_webhook_url", "dingtalk_webhook_url", "dingtalk_webhook_secret"):
+        for key in (
+            "wecom_webhook_url",
+            "dingtalk_webhook_url",
+            "dingtalk_webhook_secret",
+            "feishu_app_id",
+            "feishu_app_secret",
+            "feishu_receive_id",
+            "feishu_receive_id_type",
+        ):
             if val.get(key) is not None:
                 base[key] = str(val[key]).strip()
     return base
@@ -135,8 +153,9 @@ def dispatch_event_notification(
     event_type: str,
     title: str,
     markdown_body: str,
+    feishu_card: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Send notification if enabled and subscribed to event_type ('dispatch_gate'|'pending_card'|'radar_alert'|'manual')."""
+    """Send notification to WeCom, DingTalk, and/or Feishu interactive card."""
     cfg = load_notifications_config(db)
     if event_type != "manual":
         if not cfg.get("enabled"):
@@ -150,11 +169,29 @@ def dispatch_event_notification(
         if flag and not cfg.get(flag, True):
             return None
 
+    results: Dict[str, Any] = {}
     dispatcher = NotificationDispatcher(
         wecom_webhook_url=cfg.get("wecom_webhook_url", ""),
         dingtalk_webhook_url=cfg.get("dingtalk_webhook_url", ""),
         dingtalk_webhook_secret=cfg.get("dingtalk_webhook_secret", ""),
     )
-    if not dispatcher.has_any_channel():
-        return {}
-    return dispatcher.send_markdown(title=title, markdown_body=markdown_body)
+    if dispatcher.has_any_channel():
+        results.update(dispatcher.send_markdown(title=title, markdown_body=markdown_body))
+
+    if (
+        cfg.get("feishu_enabled")
+        and cfg.get("feishu_app_id")
+        and cfg.get("feishu_app_secret")
+        and cfg.get("feishu_receive_id")
+    ):
+        from app.risk_company.notifications.feishu import FeishuClient
+
+        f_client = FeishuClient(cfg["feishu_app_id"], cfg["feishu_app_secret"])
+        card_obj = feishu_card or FeishuClient.build_briefing_card(title, markdown_body)
+        results["feishu"] = f_client.send_card(
+            receive_id=cfg["feishu_receive_id"],
+            receive_id_type=cfg.get("feishu_receive_id_type", "chat_id"),
+            card=card_obj,
+        )
+
+    return results

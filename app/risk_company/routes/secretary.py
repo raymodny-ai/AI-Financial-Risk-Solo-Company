@@ -118,5 +118,54 @@ async def test_notifications_push(db: Session = Depends(get_db)):
         body,
     )
     if not results:
-        raise HTTPException(status_code=400, detail="请先配置至少一个企业微信或钉钉 Webhook URL")
+        raise HTTPException(status_code=400, detail="请先配置至少一个企业微信、钉钉 Webhook 或飞书机器人")
     return {"results": results}
+
+
+@router.get("/feishu/status", dependencies=[Depends(verify_desk_session)])
+def get_feishu_status(request: Request, db: Session = Depends(get_db)):
+    cfg = load_notifications_config(db)
+    bridge = getattr(request.app.state, "feishu_bridge", None)
+    return {
+        "configured": bool(cfg.get("feishu_enabled") and cfg.get("feishu_app_id") and cfg.get("feishu_app_secret")),
+        "bridge": bridge.status_summary() if bridge else {"running": False, "status": "not_initialized", "sdk_installed": False},
+    }
+
+
+@router.post("/feishu/callback")
+async def feishu_event_or_card_callback(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
+    """Handle Feishu URL verification challenge, incoming text events, and interactive card actions."""
+    import json as _json
+    from app.risk_company.notifications.feishu import (
+        handle_feishu_card_action,
+        handle_feishu_text_event,
+    )
+
+    body = await request.json()
+    if body.get("type") == "url_verification" and body.get("challenge"):
+        return {"challenge": body["challenge"]}
+
+    runner = get_runner(request)
+    # Interactive card action callback
+    action = body.get("action")
+    if isinstance(action, dict) and isinstance(action.get("value"), dict):
+        return await handle_feishu_card_action(action["value"], runner=runner, background_tasks=background_tasks)
+
+    # Event v2 message callback
+    event = body.get("event") or {}
+    msg = event.get("message") or {}
+    if msg.get("content"):
+        try:
+            parsed = _json.loads(msg["content"]) if isinstance(msg["content"], str) else msg["content"]
+            text = str(parsed.get("text") or "").strip()
+        except Exception:
+            text = ""
+        if text:
+            res = await handle_feishu_text_event(text, db=db, runner=runner, background_tasks=background_tasks)
+            return {"ok": True, **res}
+
+    return {"ok": True, "ignored": True}

@@ -137,12 +137,17 @@ class SecretaryChatRequest(BaseModel):
 
 
 class NotificationsConfigPayload(BaseModel):
-    """Runtime IM push webhook configuration (WeCom / DingTalk)."""
+    """Runtime IM push webhook & Feishu bot configuration (WeCom / DingTalk / Feishu)."""
 
     enabled: bool = False
     wecom_webhook_url: str = Field(default="", max_length=512)
     dingtalk_webhook_url: str = Field(default="", max_length=512)
     dingtalk_webhook_secret: str = Field(default="", max_length=256)
+    feishu_enabled: bool = False
+    feishu_app_id: str = Field(default="", max_length=128)
+    feishu_app_secret: str = Field(default="", max_length=256)
+    feishu_receive_id: str = Field(default="", max_length=128)
+    feishu_receive_id_type: str = Field(default="chat_id", max_length=32)
     notify_on_dispatch_gate: bool = True
     notify_on_pending_card: bool = True
     notify_on_radar_alert: bool = True

@@ -336,6 +336,8 @@ class WorkflowRepository:
                     from app.risk_company.notifications.dispatcher import dispatch_event_notification
 
                     if interrupted == "dispatch_gate":
+                        from app.risk_company.notifications.feishu import FeishuClient
+
                         dp = final_state.get("dispatch_plan") or {}
                         seats_str = "、".join(dp.get("selected_seats") or []) or "--"
                         custom_str = "、".join(c.get("role_name", "") for c in (dp.get("custom_specialists") or []))
@@ -347,7 +349,20 @@ class WorkflowRepository:
                             + f"- **调度理由**：{dp.get('rationale', '请前往总控台审阅并放行')}\n"
                             + "\n请前往总控台「💼 秘书办公室」或「🧪 点名深检」确认放行。"
                         )
-                        dispatch_event_notification(db, "dispatch_gate", f"⏸️ 编组待确认 · {run_row.symbol}", body)
+                        f_card = FeishuClient.build_dispatch_gate_card(
+                            run_id=run_id,
+                            symbol=run_row.symbol,
+                            asset_class=run_row.asset_class,
+                            horizon_tag=run_row.horizon_tag,
+                            dispatch_plan=dp,
+                        )
+                        dispatch_event_notification(
+                            db,
+                            "dispatch_gate",
+                            f"⏸️ 编组待确认 · {run_row.symbol}",
+                            body,
+                            feishu_card=f_card,
+                        )
                     elif interrupted == "human_review" and final_state.get("card_id"):
                         cp = final_state.get("card_payload") or {}
                         rating = cp.get("final_rating", "UNKNOWN")

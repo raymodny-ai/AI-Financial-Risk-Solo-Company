@@ -110,6 +110,27 @@ def evaluate_rules(
                     evidence_refs=["Q-PM-ROLL-COST"],
                 )
             )
+        gsr_z = snapshot.get_value("Q-PM-GSR-Z60")
+        if gsr_z is not None and abs(gsr_z) >= 2.0:
+            yellow_alerts.append(
+                RuleTrigger(
+                    rule_id="R-PM-GSR-EXTREME",
+                    severity="YELLOW_ALERT",
+                    message=f"金银比 (GLD/SLV) 60日偏离 Z-Score={gsr_z:.2f} 处于极端区间，警惕均值回归与金银轮动风险",
+                    evidence_refs=["Q-PM-GSR", "Q-PM-GSR-Z60"],
+                )
+            )
+        ma20_dev = snapshot.get_value("Q-TECH-MA20-DEV")
+        vol_spike = snapshot.get_value("Q-PM-VOL-SPIKE")
+        if (ma20_dev is not None and ma20_dev >= 8.0) or (vol_spike is not None and vol_spike >= 1.8):
+            yellow_alerts.append(
+                RuleTrigger(
+                    rule_id="R-PM-PULSE-OVERHEAT",
+                    severity="YELLOW_ALERT",
+                    message=f"贵金属短期脉冲过热（20日乖离={ma20_dev}% · 5D/60D波动突增={vol_spike}x），严防避险情绪退潮后急跌",
+                    evidence_refs=["Q-TECH-MA20-DEV", "Q-PM-VOL-SPIKE"],
+                )
+            )
         if horizon == HorizonTag.SWING:
             macro_days = snapshot.get_value("Q-PM-MACRO-DAYS")
             if macro_days is not None and macro_days <= cfg.pm_swing_macro_days:

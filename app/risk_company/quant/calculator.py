@@ -468,6 +468,48 @@ def compute_quant_snapshot(
                 if gld_vol20 and gld_vol20 > 0 and my_vol20 is not None:
                     metrics["Q-PM-VOL-RATIO-GLD"] = QuantMetric(metric_id="Q-PM-VOL-RATIO-GLD", label="相对 GLD 20日波动率倍数", value=_clean_float(my_vol20 / gld_vol20, 3), unit="x")
 
+            # Phase D: Gold/Silver Ratio (GSR) & 60D Mean-Reversion Z-Score
+            gsr_val = None
+            gsr_z60 = None
+            if gld_df is not None and not gld_df.empty and slv_df is not None and not slv_df.empty:
+                g_sub = gld_df[["date", "value"]].rename(columns={"value": "gld"}).copy()
+                s_sub = slv_df[["date", "value"]].rename(columns={"value": "slv"}).copy()
+                g_sub["gld"] = pd.to_numeric(g_sub["gld"], errors="coerce")
+                s_sub["slv"] = pd.to_numeric(s_sub["slv"], errors="coerce")
+                m_gs = g_sub.merge(s_sub, on="date", how="inner").dropna()
+                m_gs = m_gs[(m_gs["gld"] > 0) & (m_gs["slv"] > 0)]
+                if not m_gs.empty:
+                    ratio_s = (m_gs["gld"] / m_gs["slv"]).astype(float)
+                    gsr_val = _clean_float(float(ratio_s.iloc[-1]), 3)
+                    if len(ratio_s) >= 20:
+                        tail_r = ratio_s.iloc[-min(60, len(ratio_s)):]
+                        r_std = float(tail_r.std(ddof=1)) if len(tail_r) >= 2 else 0.0
+                        gsr_z60 = _clean_float((float(tail_r.iloc[-1]) - float(tail_r.mean())) / r_std if r_std > 0 else 0.0, 3)
+            metrics["Q-PM-GSR"] = QuantMetric(
+                metric_id="Q-PM-GSR",
+                label="金银比代理 (GLD/SLV)",
+                value=gsr_val,
+                status=MetricStatus.OK if gsr_val is not None else MetricStatus.UNAVAILABLE_DEGRADED,
+            )
+            metrics["Q-PM-GSR-Z60"] = QuantMetric(
+                metric_id="Q-PM-GSR-Z60",
+                label="金银比 60日均值回归 Z-Score",
+                value=gsr_z60,
+                status=MetricStatus.OK if gsr_z60 is not None else MetricStatus.UNAVAILABLE_DEGRADED,
+            )
+
+            # Phase D: Short-term 5D vs 60D Volatility Spike Ratio (pulse overheat detector)
+            vol5_val, _ = _ann_vol(bars["ret"], 5)
+            vol60_val = metrics["Q-GEN-VOL60"].value
+            vol_spike = _clean_float(vol5_val / vol60_val, 3) if (vol5_val is not None and vol60_val and vol60_val > 0) else None
+            metrics["Q-PM-VOL-SPIKE"] = QuantMetric(
+                metric_id="Q-PM-VOL-SPIKE",
+                label="5日/60日波动率突增倍数",
+                value=vol_spike,
+                unit="x",
+                status=MetricStatus.OK if vol_spike is not None else MetricStatus.SHORT_HISTORY,
+            )
+
             if gld_df is not None and slv_df is not None and not gld_df.empty and not slv_df.empty:
                 m_gsr = gld_df[["date", "value"]].rename(columns={"value": "gld"}).merge(slv_df[["date", "value"]].rename(columns={"value": "slv"}), on="date", how="inner")
                 m_gsr = m_gsr[(m_gsr["slv"] > 0) & (m_gsr["gld"] > 0)]
