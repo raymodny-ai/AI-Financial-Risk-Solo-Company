@@ -55,6 +55,11 @@ export async function renderCockpitView(
   const scoreBadgeCls =
     Number(scoreVal) >= 3.0 ? 'badge-red' : Number(scoreVal) >= 1.5 ? 'badge-yellow' : 'badge-green';
 
+  const gexNeg = Number(gex.gex_calibrated ?? gex.gex_local ?? 0) < 0;
+  const vixBwd = String(vix.state || '').toUpperCase().includes('BACKWARD');
+  const optAwakeHint = gexNeg || vixBwd ? '<span class="badge badge-yellow">⚡ 已触发自动点将</span>' : '<span class="muted">常态待命</span>';
+  const macAwakeHint = Number(scoreVal) >= 3.0 ? '<span class="badge badge-yellow">⚡ 高共振点将</span>' : '<span class="muted">常驻盯盘</span>';
+
   const weatherHtml = resObj.ok
     ? `
       <div class="metric-grid" style="margin-top:10px;">
@@ -64,22 +69,23 @@ export async function renderCockpitView(
             <span>${esc(scoreVal)} / ${esc(maxVal)}</span>
             <span class="badge ${scoreBadgeCls}">${esc(rMeta.alert_level || 'OK')} (${esc(pctVal)}%)</span>
           </div>
-          <div class="muted" style="font-size:0.74rem;margin-top:4px;">更新于 ${esc((resObj.timestamp || '').replace('T', ' ').slice(0, 19))}</div>
+          <div class="muted" style="font-size:0.74rem;margin-top:4px;">归口：<strong>宏观联动 / 贵金属避险核验</strong> · ${macAwakeHint}</div>
         </div>
         <div class="metric-tile">
           <div class="m-label">🧱 GEX 期权墙 (${esc(gex.state || '--')})</div>
           <div class="m-val mono" style="font-size:1.02rem;">${esc(fmtBillions(gex.gex_calibrated ?? gex.gex_local))}</div>
-          <div class="muted" style="font-size:0.74rem;margin-top:4px;">Put墙 ${esc(gex.put_wall_level ?? '--')} · Call墙 ${esc(gex.call_wall_level ?? '--')} · Flip ${esc(gex.flip_zone_lower ?? '--')}</div>
+          <div class="muted" style="font-size:0.74rem;margin-top:4px;">Put ${esc(gex.put_wall_level ?? '--')} · Call ${esc(gex.call_wall_level ?? '--')} · Flip ${esc(gex.flip_zone_lower ?? '--')}</div>
+          <div class="muted" style="font-size:0.74rem;margin-top:3px;">归口：<strong>期权尾部专家</strong> · ${optAwakeHint}</div>
         </div>
         <div class="metric-tile">
           <div class="m-label">📈 VIX 期限结构</div>
-          <div class="m-val mono" style="font-size:1.02rem;">${esc(vix.vix_spot ?? '--')} <span class="badge ${String(vix.state || '').includes('BACKWARD') ? 'badge-red' : 'badge-green'}">${esc(vix.state || '--')}</span></div>
-          <div class="muted" style="font-size:0.74rem;margin-top:4px;">${esc(vix.details || '正常')}</div>
+          <div class="m-val mono" style="font-size:1.02rem;">${esc(vix.vix_spot ?? '--')} <span class="badge ${vixBwd ? 'badge-red' : 'badge-green'}">${esc(vix.state || '--')}</span></div>
+          <div class="muted" style="font-size:0.74rem;margin-top:4px;">${esc(vix.details || '正常')} · 归口：<strong>期权尾部 / 宏观</strong></div>
         </div>
         <div class="metric-tile">
           <div class="m-label">🕶️ 暗盘 DIX · 跨资产</div>
           <div class="m-val mono" style="font-size:1.02rem;">DIX ${esc(dp.dix_value ?? '--')}%</div>
-          <div class="muted" style="font-size:0.74rem;margin-top:4px;">暗盘: ${esc(dp.state || '--')} · 加密: ${esc(crypto.state || '--')} · 跨资产: ${esc(cross.state || '--')}</div>
+          <div class="muted" style="font-size:0.74rem;margin-top:4px;">暗盘归口：<strong>个股/ETF专家</strong> · 加密(${esc(crypto.state || '--')})/跨资产(${esc(cross.state || '--')})归口：<strong>宏观</strong></div>
         </div>
       </div>`
     : `

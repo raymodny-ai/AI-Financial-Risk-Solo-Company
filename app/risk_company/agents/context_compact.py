@@ -33,6 +33,76 @@ def compact_metrics_for_llm(snapshot: QuantSnapshot) -> Dict[str, Dict[str, Any]
     return out
 
 
+_ALL_8524_METRICS = frozenset(
+    {
+        "Q-RES-SCORE",
+        "Q-RES-PCT",
+        "Q-GEX-CAL",
+        "Q-GEX-PUT-WALL",
+        "Q-GEX-CALL-WALL",
+        "Q-GEX-FLIP-LOW",
+        "Q-VIX-SPOT",
+        "Q-VIX-BACKWARDATION",
+        "Q-DARKPOOL-DIX",
+    }
+)
+
+# Role-scoped ownership: each specialist only receives the 8524 microstructure metrics it is trained to analyze.
+SEAT_8524_METRIC_ALLOWLIST: Dict[str, frozenset[str]] = {
+    "options_tail_specialist": frozenset(
+        {"Q-GEX-CAL", "Q-GEX-PUT-WALL", "Q-GEX-CALL-WALL", "Q-GEX-FLIP-LOW", "Q-VIX-SPOT", "Q-VIX-BACKWARDATION"}
+    ),
+    "stock_specialist": frozenset({"Q-DARKPOOL-DIX"}),
+    "etf_specialist": frozenset({"Q-DARKPOOL-DIX", "Q-RES-SCORE"}),
+    "macro_specialist": frozenset({"Q-RES-SCORE", "Q-RES-PCT", "Q-VIX-SPOT", "Q-VIX-BACKWARDATION"}),
+    "pm_etf_specialist": frozenset({"Q-RES-SCORE", "Q-RES-PCT"}),
+}
+
+SEAT_8524_DIM_ALLOWLIST: Dict[str, tuple[str, ...]] = {
+    "options_tail_specialist": ("gex", "vix"),
+    "stock_specialist": ("darkpool",),
+    "etf_specialist": ("darkpool",),
+    "macro_specialist": ("vix", "crypto", "cross_asset"),
+    "pm_etf_specialist": ("cross_asset",),
+}
+
+
+def filter_metrics_for_seat(snapshot: QuantSnapshot, seat_id: Optional[str]) -> Dict[str, Dict[str, Any]]:
+    """Return seat-scoped metrics dict: keeps core quant metrics + only the 8524 metrics owned by seat_id."""
+    allowed_8524 = SEAT_8524_METRIC_ALLOWLIST.get(seat_id or "", frozenset())
+    out: Dict[str, Dict[str, Any]] = {}
+    for mid, m in snapshot.metrics.items():
+        if mid in _ALL_8524_METRICS and mid not in allowed_8524:
+            continue
+        out[mid] = {"label": m.label, "value": m.value, "unit": m.unit, "status": m.status.value}
+    return out
+
+
+def build_8524_slice_for_seat(seat_id: Optional[str]) -> Optional[Dict[str, Any]]:
+    """Extract only the 8524 dimension details owned by seat_id (zero noise for unrelated seats)."""
+    dims_wanted = SEAT_8524_DIM_ALLOWLIST.get(seat_id or "")
+    if not dims_wanted:
+        return None
+    try:
+        from app.risk_company.data_providers.adapters.multi_resonance import MULTI_RESONANCE_ADAPTER
+
+        if not MULTI_RESONANCE_ADAPTER.is_enabled():
+            return None
+        mr = MULTI_RESONANCE_ADAPTER.fetch_scores()
+        if not mr.get("ok"):
+            return None
+        raw_dims = mr.get("dimensions") or {}
+        scoped = {k: raw_dims[k] for k in dims_wanted if k in raw_dims}
+        if not scoped:
+            return None
+        out: Dict[str, Any] = {"dimensions": scoped}
+        if seat_id in ("macro_specialist", "pm_etf_specialist", "etf_specialist"):
+            out["resonance"] = mr.get("resonance") or {}
+        return out
+    except Exception:
+        return None
+
+
 def compact_rules_for_llm(rules: Optional[RuleEvaluationResult]) -> Dict[str, Any]:
     """Serialize RuleEvaluationResult concisely without repetitive fields."""
     if rules is None:

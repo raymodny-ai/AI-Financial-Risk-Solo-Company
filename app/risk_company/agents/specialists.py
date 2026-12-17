@@ -6,7 +6,12 @@ import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from app.risk_company.agents.base import AgentSeat
-from app.risk_company.agents.context_compact import compact_metrics_for_llm, compact_rules_for_llm
+from app.risk_company.agents.context_compact import (
+    build_8524_slice_for_seat,
+    compact_metrics_for_llm,
+    compact_rules_for_llm,
+    filter_metrics_for_seat,
+)
 from app.risk_company.agents.registry import SEAT_REGISTRY, register_seat
 from app.risk_company.agents.schemas import (
     CustomSpecialistSpec,
@@ -87,8 +92,9 @@ def _context_payload(
     focus_note: str,
     historical_lessons: Optional[List[Dict[str, Any]]] = None,
     state: Optional[Dict[str, Any]] = None,
+    seat_id: Optional[str] = None,
 ) -> str:
-    metrics_compact = {
+    metrics_compact = filter_metrics_for_seat(snapshot, seat_id) if seat_id else {
         k: {"label": m.label, "value": m.value, "unit": m.unit, "status": m.status.value}
         for k, m in snapshot.metrics.items()
     }
@@ -114,6 +120,9 @@ def _context_payload(
         "quant_metrics": metrics_compact,
         "events": docs,
     }
+    scoped_8524 = build_8524_slice_for_seat(seat_id)
+    if scoped_8524:
+        payload["resonance_8524_scoped"] = scoped_8524
     if historical_lessons:
         payload["historical_lessons"] = historical_lessons[:3]
     return json.dumps(payload, ensure_ascii=False)
@@ -168,7 +177,7 @@ class _CoreSpecialistSeat(AgentSeat):
             f"当前评估周期：{snap.horizon.value}。重点检查：{focus_note or '常规入场前排雷'}。"
             f"{lesson_hint}{skill_block}"
         )
-        user_prompt = _context_payload(snap, bundle, focus_note, historical_lessons=lessons, state=state)
+        user_prompt = _context_payload(snap, bundle, focus_note, historical_lessons=lessons, state=state, seat_id=self.seat_id)
         return sys_prompt, user_prompt
 
 
@@ -348,7 +357,7 @@ class OptionsTailSpecialist(AgentSeat):
             "严禁编造数字，evidence_refs 数组中每项只能写纯键名或 doc_id（如 \"Q-GEN-VOL20\"、\"tool:portfolio_corr:GLD\"），严禁写成 \"ID=数值\" 格式，仅列最核心的 3-8 个引用。"
             f"{lesson_hint}{skill_block}"
         )
-        user_prompt = _context_payload(snap, bundle, focus_note, historical_lessons=lessons, state=state)
+        user_prompt = _context_payload(snap, bundle, focus_note, historical_lessons=lessons, state=state, seat_id=self.seat_id)
         return sys_prompt, user_prompt
 
     def fallback(self, state: Dict[str, Any]) -> SpecialistReport:
@@ -404,11 +413,31 @@ async def run_dispatch_triage(
     else:
         available_seats = [s for s in all_seats if s.default_enabled]
 
+    # v5.1 Role-Scoped Anomaly Auto-Awakening: if 8524 reports negative GEX or VIX backwardation,
+    # surface options_tail_specialist automatically so the right expert handles dealer gamma / vol stress!
+    gex_cal = snapshot.get_value("Q-GEX-CAL")
+    vix_bwd = snapshot.get_value("Q-VIX-BACKWARDATION")
+    res_score = snapshot.get_value("Q-RES-SCORE")
+    gex_vix_anomaly = (gex_cal is not None and gex_cal < 0) or (vix_bwd is not None and vix_bwd >= 1.0)
+    if gex_vix_anomaly:
+        opt_seat = reg.get("options_tail_specialist")
+        if opt_seat is not None and all(s.seat_id != "options_tail_specialist" for s in available_seats):
+            available_seats.append(opt_seat)
+
     deterministic_seats = reg.select_seats(run_state, enabled_seats=enabled_seats, department="specialists")
+    if gex_vix_anomaly:
+        opt_seat = reg.get("options_tail_specialist")
+        if opt_seat is not None and all(s.seat_id != "options_tail_specialist" for s in deterministic_seats):
+            deterministic_seats.append(opt_seat)
     det_ids = [s.seat_id for s in deterministic_seats]
     max_custom = max(0, min(2, int(max_custom_specialists)))
 
     if not router.is_live_configured() or not available_seats:
+        reason = (
+            "离线/确定性规则编组（检测到 8524 负 Gamma / VIX 倒挂异动，已自动按需点将期权尾部风险专家）。"
+            if gex_vix_anomaly
+            else "离线/确定性规则编组（按标的类别与专属事件精准匹配）。"
+        )
         return (
             deterministic_seats,
             [],
@@ -416,7 +445,7 @@ async def run_dispatch_triage(
                 "source": "deterministic_fallback",
                 "selected_seats": det_ids,
                 "custom_specialists": [],
-                "rationale": "离线/确定性规则编组（按标的类别与专属事件精准匹配）。",
+                "rationale": reason,
             },
         )
 
@@ -440,12 +469,18 @@ async def run_dispatch_triage(
     if lessons:
         lesson_hint = "\n【历史误判警示】：" + "；".join(str(l.get("lesson_text", ""))[:100] for l in lessons[:3])
 
+    anomaly_hint = ""
+    if gex_vix_anomaly:
+        anomaly_hint = "\n【8524 微观结构异动提示】当前监测到负 Gamma (GEX<0) 或 VIX 期限倒挂，强烈建议勾选 options_tail_specialist 专职拆解期权墙防线与波动放大风险。"
+    elif res_score is not None and res_score >= 3.0:
+        anomaly_hint = "\n【8524 宏观共振提示】当前多源共振总分 >= 3.0，建议勾选 macro_specialist 评估跨资产与流动性传导。"
+
     sys_prompt = (
         "你是 1 人 AI 风控公司的【第 1→2 部门总调度官】。"
         "请根据第 1 部门量化快照、规则初筛与标的画像，从 available_seats 中精准挑选本次最必要的 1~3 位系统专家（无关品类坚决不选，例如纯科技股不要选贵金属专家）。"
         f"{custom_instruction}"
         "严禁编造不存在的 seat_id。"
-        f"{lesson_hint}"
+        f"{anomaly_hint}{lesson_hint}"
     )
     user_payload = {
         "symbol": snapshot.symbol,
