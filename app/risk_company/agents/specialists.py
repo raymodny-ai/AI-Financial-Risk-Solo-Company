@@ -291,7 +291,7 @@ class MacroSpecialistSeat(_CoreSpecialistSeat):
     display_name = "宏观联动Agent"
     primary_asset_class = None
     cross_flag_key = None
-    allowed_tools = ("macro_calendar_lookup",)
+    allowed_tools = ("macro_calendar_lookup", "multi_resonance_lookup")
 
     def fallback(self, state: Dict[str, Any]) -> SpecialistReport:
         snap = _snapshot_from_state(state)
@@ -319,7 +319,7 @@ class OptionsTailSpecialist(AgentSeat):
     display_name = "期权尾部风险专职Agent"
     department = "specialists"
     model_tier = ModelTier.FAST
-    allowed_tools = ("portfolio_corr_check", "macro_calendar_lookup")
+    allowed_tools = ("portfolio_corr_check", "macro_calendar_lookup", "multi_resonance_lookup")
     default_enabled = False
 
     def resolve_focus_mode(self, state: Dict[str, Any]) -> str:

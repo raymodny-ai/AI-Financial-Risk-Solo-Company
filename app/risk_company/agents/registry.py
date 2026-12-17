@@ -8,7 +8,7 @@ from app.risk_company.models import RuleConfig
 
 TSeat = TypeVar("TSeat", bound=AgentSeat)
 
-DEFAULT_ENABLED_TOOLS = ["macro_calendar_lookup", "portfolio_corr_check", "pm_regime_diagnostics"]
+DEFAULT_ENABLED_TOOLS = ["macro_calendar_lookup", "portfolio_corr_check", "pm_regime_diagnostics", "multi_resonance_lookup"]
 
 
 class SeatRegistry:

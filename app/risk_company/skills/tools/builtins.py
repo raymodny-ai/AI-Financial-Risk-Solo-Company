@@ -201,3 +201,78 @@ class PmRegimeDiagnosticsTool(ReadOnlyTool):
 TOOL_REGISTRY.register(MacroCalendarLookupTool())
 TOOL_REGISTRY.register(PortfolioCorrCheckTool())
 TOOL_REGISTRY.register(PmRegimeDiagnosticsTool())
+
+
+class MultiResonanceArgs(BaseModel):
+    """Arguments for multi_resonance_lookup tool."""
+
+    include_symbol_gex: bool = Field(default=True, description="是否同时查询单标的专属 GEX 期权墙")
+
+
+class MultiResonanceLookupTool(ReadOnlyTool):
+    """Read-only lookup of live Multi-Resonance 8524 scores, GEX Put/Call walls, VIX term structure & DIX darkpool."""
+
+    name = "multi_resonance_lookup"
+    description = "只读查询局域网 8524 多源共振监控系统的总共振分、做市商 GEX 期权墙/Flip Zone、VIX 期限结构与暗盘 DIX。"
+    args_schema = MultiResonanceArgs
+    timeout_sec = 5.0
+    cache_ttl_sec = 60
+
+    async def run(self, args: MultiResonanceArgs, state: Dict[str, Any]) -> ToolEvidence:
+        from app.risk_company.data_providers.adapters.multi_resonance import MULTI_RESONANCE_ADAPTER
+
+        sym = str(state.get("symbol") or "SPX").upper()
+        mr = MULTI_RESONANCE_ADAPTER.fetch_scores()
+        if not mr.get("ok"):
+            return ToolEvidence(
+                doc_id=f"tool:multi_resonance:{sym}",
+                tool_name=self.name,
+                summary=f"8524 多源共振系统当前不可达或未启用（{mr.get('error', 'disabled')}），已降级为常规量化评估。",
+                metrics={},
+            )
+
+        res_obj = mr.get("resonance") or {}
+        dims = mr.get("dimensions") or {}
+        gex_d = dims.get("gex") or {}
+        vix_d = dims.get("vix") or {}
+        dp_d = dims.get("darkpool") or {}
+
+        out_metrics: Dict[str, float] = {}
+        if res_obj.get("total_score") is not None:
+            out_metrics["resonance_score"] = float(res_obj["total_score"])
+        if gex_d.get("gex_calibrated") is not None:
+            out_metrics["gex_calibrated"] = float(gex_d["gex_calibrated"])
+        if gex_d.get("put_wall_level") is not None:
+            out_metrics["put_wall_level"] = float(gex_d["put_wall_level"])
+        if gex_d.get("call_wall_level") is not None:
+            out_metrics["call_wall_level"] = float(gex_d["call_wall_level"])
+        if vix_d.get("vix_spot") is not None:
+            out_metrics["vix_spot"] = float(vix_d["vix_spot"])
+        if dp_d.get("dix_value") is not None:
+            out_metrics["dix_value"] = float(dp_d["dix_value"])
+
+        sym_note = ""
+        if args.include_symbol_gex and sym not in ("SPX", "UNKNOWN"):
+            sg = MULTI_RESONANCE_ADAPTER.fetch_symbol_gex(sym)
+            if sg.get("ok") and isinstance(sg.get("data"), dict):
+                sd = sg["data"]
+                if sd.get("put_wall_level") is not None:
+                    out_metrics["symbol_put_wall"] = float(sd["put_wall_level"])
+                if sd.get("call_wall_level") is not None:
+                    out_metrics["symbol_call_wall"] = float(sd["call_wall_level"])
+                sym_note = f"；{sym} 专属 Put/Call 墙={sd.get('put_wall_level')}/{sd.get('call_wall_level')}"
+
+        summary = (
+            f"8524 多源共振总分={res_obj.get('total_score')}/{res_obj.get('max_score', 5.0)} ({res_obj.get('alert_level')})，"
+            f"GEX={gex_d.get('state')} (Put墙={gex_d.get('put_wall_level')}, Call墙={gex_d.get('call_wall_level')})，"
+            f"VIX={vix_d.get('vix_spot')} ({vix_d.get('state')})，暗盘 DIX={dp_d.get('dix_value')}%{sym_note}。"
+        )
+        return ToolEvidence(
+            doc_id=f"tool:multi_resonance:{sym}",
+            tool_name=self.name,
+            summary=summary,
+            metrics=out_metrics,
+        )
+
+
+TOOL_REGISTRY.register(MultiResonanceLookupTool())

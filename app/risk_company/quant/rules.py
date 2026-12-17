@@ -310,6 +310,39 @@ def evaluate_rules(
             )
         )
 
+    # v5.0 Multi-Resonance 8524 Soft Yellow Alerts (never trigger forced_high_red hard veto)
+    res_score = snapshot.get_value("Q-RES-SCORE")
+    if res_score is not None and res_score >= 3.0:
+        yellow_alerts.append(
+            RuleTrigger(
+                rule_id="R-RES-HIGH",
+                severity="YELLOW_ALERT",
+                message=f"8524 多源共振总分升至 {res_score:.2f}/5.0 (≥3.0)，系统性波动共振风险抬升",
+                evidence_refs=["Q-RES-SCORE", "Q-RES-PCT"],
+            )
+        )
+    gex_cal = snapshot.get_value("Q-GEX-CAL")
+    if gex_cal is not None and gex_cal < 0:
+        gex_note = (snapshot.metrics.get("Q-GEX-CAL").note if snapshot.metrics.get("Q-GEX-CAL") else "")
+        yellow_alerts.append(
+            RuleTrigger(
+                rule_id="R-GEX-NEG-WALL",
+                severity="YELLOW_ALERT",
+                message=f"做市商处于负 Gamma 区间 (GEX={gex_cal:,.0f})，波动易被对冲盘放大" + (f"：{gex_note}" if gex_note else ""),
+                evidence_refs=["Q-GEX-CAL", "Q-GEX-PUT-WALL"],
+            )
+        )
+    vix_bwd = snapshot.get_value("Q-VIX-BACKWARDATION")
+    if vix_bwd is not None and vix_bwd >= 1.0:
+        yellow_alerts.append(
+            RuleTrigger(
+                rule_id="R-VIX-BACKWARDATION",
+                severity="YELLOW_ALERT",
+                message="8524 监测到 VIX 期限结构倒挂 (BACKWARDATION)，短期恐慌溢价显著升温",
+                evidence_refs=["Q-VIX-SPOT", "Q-VIX-BACKWARDATION"],
+            )
+        )
+
     forced_high_red = len(red_vetoes) > 0
     if forced_high_red:
         radar_status = "HIGH_RED"

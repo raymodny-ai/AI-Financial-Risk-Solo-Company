@@ -116,6 +116,10 @@ export const RiskApi = {
   updateNotificationsConfig: (payload) => apiFetch('/config/notifications', { method: 'PUT', body: JSON.stringify(payload) }),
   testNotifications: () => apiFetch('/notifications/test', { method: 'POST' }),
 
+  getCockpitOverview: () => apiFetch('/cockpit/overview'),
+  getAdapters: () => apiFetch('/adapters'),
+  syncAdapter: (adapterId) => apiFetch(`/adapters/${encodeURIComponent(adapterId)}/sync`, { method: 'POST' }),
+
   getSystemStatus: () => apiFetch('/system/status'),
   getSystemLogs: ({ limit = 200, level = 'ALL', q = '' } = {}) => {
     const params = new URLSearchParams({ limit: String(limit), level, q });

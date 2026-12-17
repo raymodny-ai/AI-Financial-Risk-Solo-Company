@@ -26,6 +26,13 @@ class Settings(BaseSettings):
     market_fetch_range: str = "2y"
     market_fetch_cooldown_seconds: int = 900
 
+    # External Data Source Adapters (Multi-Resonance 8524 + FRED Public Macro)
+    enable_multi_resonance_adapter: bool = False
+    multi_resonance_base_url: str = "http://192.168.1.190:8524"
+    multi_resonance_timeout_seconds: float = 4.0
+    multi_resonance_cache_ttl_seconds: int = 60
+    enable_fred_macro_adapter: bool = True
+
     # Founder Secretary IM Push Webhooks (WeCom / DingTalk / Feishu)
     wecom_webhook_url: str = ""
     dingtalk_webhook_url: str = ""

@@ -557,6 +557,100 @@ def compute_quant_snapshot(
         status=MetricStatus.OK,
     )
 
+    # Optional v5.0 Multi-Resonance 8524 Microstructure Injection (graceful no-op when disabled or offline)
+    try:
+        from app.risk_company.data_providers.adapters.multi_resonance import MULTI_RESONANCE_ADAPTER
+
+        if MULTI_RESONANCE_ADAPTER.is_enabled():
+            mr = MULTI_RESONANCE_ADAPTER.fetch_scores()
+            if mr.get("ok"):
+                res_obj = mr.get("resonance") or {}
+                dims = mr.get("dimensions") or {}
+                gex_d = dims.get("gex") or {}
+                vix_d = dims.get("vix") or {}
+                dp_d = dims.get("darkpool") or {}
+
+                # Check if 8524 also tracks symbol-specific GEX
+                sym_gex = MULTI_RESONANCE_ADAPTER.fetch_symbol_gex(bundle.symbol)
+                gex_src = sym_gex.get("data") if sym_gex.get("ok") and isinstance(sym_gex.get("data"), dict) else gex_d
+                gex_scope = bundle.symbol if (sym_gex.get("ok") and isinstance(sym_gex.get("data"), dict)) else "SPX大盘"
+
+                if res_obj.get("total_score") is not None:
+                    metrics["Q-RES-SCORE"] = QuantMetric(
+                        metric_id="Q-RES-SCORE",
+                        label="多源共振总分 (8524)",
+                        value=_clean_float(float(res_obj["total_score"]), 2),
+                        unit="/5",
+                        status=MetricStatus.OK,
+                        note=str(res_obj.get("alert_level") or ""),
+                    )
+                if res_obj.get("resonance_pct") is not None:
+                    metrics["Q-RES-PCT"] = QuantMetric(
+                        metric_id="Q-RES-PCT",
+                        label="多源共振强度",
+                        value=_clean_float(float(res_obj["resonance_pct"]), 1),
+                        unit="%",
+                        status=MetricStatus.OK,
+                    )
+                gex_val = gex_src.get("gex_calibrated") if gex_src.get("gex_calibrated") is not None else gex_src.get("gex_local")
+                if gex_val is not None:
+                    metrics["Q-GEX-CAL"] = QuantMetric(
+                        metric_id="Q-GEX-CAL",
+                        label=f"做市商校准 GEX ({gex_scope})",
+                        value=_clean_float(float(gex_val), 2),
+                        unit="USD",
+                        status=MetricStatus.OK,
+                        note=str(gex_d.get("details") or gex_src.get("state") or "")[:120],
+                    )
+                if gex_src.get("put_wall_level") is not None:
+                    metrics["Q-GEX-PUT-WALL"] = QuantMetric(
+                        metric_id="Q-GEX-PUT-WALL",
+                        label=f"期权 Put Wall ({gex_scope})",
+                        value=_clean_float(float(gex_src["put_wall_level"]), 2),
+                        status=MetricStatus.OK,
+                    )
+                if gex_src.get("call_wall_level") is not None:
+                    metrics["Q-GEX-CALL-WALL"] = QuantMetric(
+                        metric_id="Q-GEX-CALL-WALL",
+                        label=f"期权 Call Wall ({gex_scope})",
+                        value=_clean_float(float(gex_src["call_wall_level"]), 2),
+                        status=MetricStatus.OK,
+                    )
+                if gex_src.get("flip_zone_lower") is not None:
+                    metrics["Q-GEX-FLIP-LOW"] = QuantMetric(
+                        metric_id="Q-GEX-FLIP-LOW",
+                        label=f"Gamma Flip 下沿 ({gex_scope})",
+                        value=_clean_float(float(gex_src["flip_zone_lower"]), 2),
+                        status=MetricStatus.OK,
+                    )
+                if vix_d.get("vix_spot") is not None:
+                    metrics["Q-VIX-SPOT"] = QuantMetric(
+                        metric_id="Q-VIX-SPOT",
+                        label="VIX 现货指数 (8524)",
+                        value=_clean_float(float(vix_d["vix_spot"]), 2),
+                        status=MetricStatus.OK,
+                        note=str(vix_d.get("state") or ""),
+                    )
+                vix_state = str(vix_d.get("state") or "").upper()
+                metrics["Q-VIX-BACKWARDATION"] = QuantMetric(
+                    metric_id="Q-VIX-BACKWARDATION",
+                    label="VIX 期限结构倒挂标记",
+                    value=1.0 if "BACKWARD" in vix_state else 0.0,
+                    status=MetricStatus.OK,
+                    note=vix_state,
+                )
+                if dp_d.get("dix_value") is not None:
+                    metrics["Q-DARKPOOL-DIX"] = QuantMetric(
+                        metric_id="Q-DARKPOOL-DIX",
+                        label="暗盘买盘指数 DIX (8524)",
+                        value=_clean_float(float(dp_d["dix_value"]), 2),
+                        unit="%",
+                        status=MetricStatus.OK,
+                        note=str(dp_d.get("state") or ""),
+                    )
+    except Exception:
+        pass
+
     return QuantSnapshot(
         symbol=bundle.symbol,
         asset_class=bundle.asset_class,
