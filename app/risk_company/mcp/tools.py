@@ -1,0 +1,806 @@
+"""12 deterministic MCP tools exposing the Solo AI Risk Desk kernel to Qoder CN & MCP clients."""
+from __future__ import annotations
+
+import asyncio
+from datetime import date, datetime, timezone
+import logging
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+import uuid
+
+from sqlalchemy.orm import Session
+
+from app.core.config import settings
+from app.risk_company.agents.risk_compliance import verify_provenance
+from app.risk_company.agents.schemas import ClaimRef
+from app.risk_company.agents.secretary import build_executive_briefing
+from app.risk_company.data_providers.adapters.multi_resonance import MULTI_RESONANCE_ADAPTER
+from app.risk_company.data_providers.provider import UserFeedDataProvider
+from app.risk_company.data_providers.schemas import AssetClass, HorizonTag, validate_safe_symbol
+from app.risk_company.export_markdown import export_risk_card_markdown
+from app.risk_company.models import PostMortemLesson, ReviewAudit, RiskCard, WatchlistItem, WorkflowRun
+from app.risk_company.notifications.dispatcher import dispatch_event_notification
+from app.risk_company.orchestrator.repository import load_active_rule_config, submit_human_decision
+from app.risk_company.quant.calculator import compute_quant_snapshot
+from app.risk_company.quant.rules import evaluate_rules
+from app.risk_company.skills.tools.builtins import PmRegimeArgs, PmRegimeDiagnosticsTool
+
+logger = logging.getLogger(__name__)
+
+
+TOOL_DEFINITIONS: List[Dict[str, Any]] = [
+    {
+        "name": "risk_get_briefing",
+        "description": "获取公司全局晨报简报：待审体检卡、等待编组审批任务、红黄灯预警标的与近期历史教训。",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "risk_manage_watchlist",
+        "description": "查询或维护监控池标的（list / add / remove / update），支持标记已持仓(is_holding)与目标仓位。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "add", "remove", "update"], "default": "list"},
+                "symbol": {"type": "string", "description": "标的代码（如 AAPL、GLD、SPY）"},
+                "asset_class": {"type": "string", "enum": ["STOCK", "ETF", "PM_ETF"], "default": "STOCK"},
+                "horizon_tag": {"type": "string", "enum": ["ALLOCATION", "SWING"], "default": "ALLOCATION"},
+                "display_name": {"type": "string", "default": ""},
+                "is_holding": {"type": "boolean"},
+                "target_weight": {"type": "number"},
+                "enabled": {"type": "boolean"},
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "risk_fetch_market_data",
+        "description": "联网拉取并缓存指定标的的最新日线行情数据（Yahoo v8 + Stooq 自动降级）到本地 feeds/bars/。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "symbol": {"type": "string", "description": "标的代码"},
+                "asset_class": {"type": "string", "enum": ["STOCK", "ETF", "PM_ETF"], "default": "STOCK"},
+                "force": {"type": "boolean", "default": False, "description": "是否强制忽略新鲜度缓存重新拉取"},
+            },
+            "required": ["symbol"],
+        },
+    },
+    {
+        "name": "risk_compute_quant",
+        "description": "运行第1部门确定性量化计算与硬红线/黄灯规则引擎（零LLM），返回全部指标 ID、精准数值与风控初筛结果。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "symbol": {"type": "string", "description": "标的代码"},
+                "asset_class": {"type": "string", "enum": ["STOCK", "ETF", "PM_ETF"], "default": "STOCK"},
+                "horizon_tag": {"type": "string", "enum": ["ALLOCATION", "SWING"], "default": "ALLOCATION"},
+                "as_of_date": {"type": "string", "description": "可选基准日 YYYY-MM-DD"},
+            },
+            "required": ["symbol"],
+        },
+    },
+    {
+        "name": "risk_get_8524_slice",
+        "description": "按专家职责切分拉取 8524 多源共振微结构实时切片（严禁向无关视角倾倒无关噪音）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "scope": {
+                    "type": "string",
+                    "enum": ["options_gex", "darkpool", "macro", "pm_haven", "all"],
+                    "default": "all",
+                    "description": "按角色范围过滤切片：options_gex(期权墙+VIX)/darkpool(暗盘DIX)/macro(宏观+Crypto+共振)/pm_haven(跨资产+避险)/all",
+                },
+                "symbol": {"type": "string", "description": "可选标的代码（如 SPY/QQQ/GLD），当 scope 为 options_gex 或 all 时附带该标的 GEX 墙"},
+                "force": {"type": "boolean", "default": False},
+            },
+            "required": ["scope"],
+        },
+    },
+    {
+        "name": "risk_pm_regime_diagnostics",
+        "description": "运行贵金属 ETF 确定性 Regime 诊断（实际利率/去美元化/脉冲过热/金银比 Z-Score 与底层实物或杠杆结构风险）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "symbol": {"type": "string", "description": "贵金属 ETF 代码（如 GLD、SLV、UGL）"},
+                "as_of_date": {"type": "string", "description": "可选基准日 YYYY-MM-DD"},
+                "include_structure_check": {"type": "boolean", "default": True},
+            },
+            "required": ["symbol"],
+        },
+    },
+    {
+        "name": "risk_get_lessons",
+        "description": "检索第5部门历史误判经验记忆库（PostMortemLesson），为当前分析注入反盲区警示。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "asset_class": {"type": "string", "enum": ["STOCK", "ETF", "PM_ETF"]},
+                "horizon_tag": {"type": "string", "enum": ["ALLOCATION", "SWING"]},
+                "limit": {"type": "integer", "default": 5, "minimum": 1, "maximum": 20},
+            },
+        },
+    },
+    {
+        "name": "risk_run_light_radar",
+        "description": "对监控池（或指定标的列表）执行零 LLM 轻雷达扫描，刷新各标的红黄绿灯状态与数据新鲜度。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "symbols": {"type": "array", "items": {"type": "string"}, "description": "可选标的列表；为空则扫描全部已启用标的"},
+                "as_of_date": {"type": "string", "description": "可选基准日 YYYY-MM-DD"},
+            },
+        },
+    },
+    {
+        "name": "risk_verify_provenance",
+        "description": "确定性数字溯源质检器：校验分析报告的每条核心陈述(claims)引用的指标 ID 与数值是否严格匹配真实量化快照，拦截 AI 幻觉数字。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "symbol": {"type": "string"},
+                "asset_class": {"type": "string", "enum": ["STOCK", "ETF", "PM_ETF"], "default": "STOCK"},
+                "horizon_tag": {"type": "string", "enum": ["ALLOCATION", "SWING"], "default": "ALLOCATION"},
+                "as_of_date": {"type": "string"},
+                "claims": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "text": {"type": "string"},
+                            "evidence_refs": {"type": "array", "items": {"type": "string"}},
+                            "cited_values": {"type": "object", "additionalProperties": {"type": "number"}},
+                        },
+                        "required": ["text", "evidence_refs"],
+                    },
+                },
+                "tool_evidence": {"type": "array", "items": {"type": "object"}},
+            },
+            "required": ["symbol", "claims"],
+        },
+    },
+    {
+        "name": "risk_save_card",
+        "description": "将通过溯源质检的体检报告正式写入 SQLite 待审池（Web UI 实时可见），并自动导出 Obsidian 兼容 Markdown 体检卡。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "symbol": {"type": "string"},
+                "asset_class": {"type": "string", "enum": ["STOCK", "ETF", "PM_ETF"], "default": "STOCK"},
+                "horizon_tag": {"type": "string", "enum": ["ALLOCATION", "SWING"], "default": "ALLOCATION"},
+                "as_of_date": {"type": "string"},
+                "ai_rating": {"type": "string", "enum": ["LOW_GREEN", "MEDIUM_YELLOW", "HIGH_RED"]},
+                "executive_summary": {"type": "string"},
+                "claims": {"type": "array", "items": {"type": "object"}},
+                "specialist_notes": {"type": "array", "items": {"type": "object"}},
+                "debate_summary": {"type": "string"},
+                "perspectives": {"type": "array", "items": {"type": "object"}},
+                "tool_evidence": {"type": "array", "items": {"type": "object"}},
+            },
+            "required": ["symbol", "ai_rating", "executive_summary", "claims"],
+        },
+    },
+    {
+        "name": "risk_submit_decision",
+        "description": "（仅限创始人明确口头/文字指令后调用）签发体检卡终审结论（APPROVE/WATCH/REJECT），写入不可篡改 SHA-256 审计链并更新 Markdown 档案。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "card_id": {"type": "string"},
+                "decision": {"type": "string", "enum": ["APPROVE", "WATCH", "REJECT"]},
+                "notes": {"type": "string", "default": ""},
+                "override_reason_code": {
+                    "type": "string",
+                    "enum": ["QUANT_NOISE", "EVENT_PRICED_IN", "SCALING_IN", "MACRO_HEDGE", "OTHER"],
+                },
+                "invalidation_plan": {"type": "string"},
+                "position_size_pct": {"type": "number"},
+            },
+            "required": ["card_id", "decision"],
+        },
+    },
+    {
+        "name": "risk_push_notification",
+        "description": "通过企业微信/钉钉/飞书通道向创始人推送 Markdown 风控简报或紧急预警。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "markdown_body": {"type": "string"},
+            },
+            "required": ["title", "markdown_body"],
+        },
+    },
+]
+
+
+def _parse_date(raw: Optional[str]) -> Optional[date]:
+    if not raw:
+        return None
+    return date.fromisoformat(str(raw).strip()[:10])
+
+
+def _get_feeds_dir(runner: Any = None) -> Path:
+    if runner is not None and getattr(runner, "feeds_dir", None):
+        return Path(runner.feeds_dir)
+    return Path(settings.user_feeds_dir)
+
+
+def _compute_context(
+    db: Session,
+    feeds_dir: Path,
+    symbol: str,
+    asset_class_str: str = "STOCK",
+    horizon_str: str = "ALLOCATION",
+    as_of_raw: Optional[str] = None,
+):
+    sym = validate_safe_symbol(symbol)
+    ac = AssetClass(str(asset_class_str or "STOCK").upper())
+    hz = HorizonTag(str(horizon_str or "ALLOCATION").upper())
+    as_of = _parse_date(as_of_raw)
+
+    provider = UserFeedDataProvider(feeds_dir, db_session=db)
+    thresholds, _ = load_active_rule_config(db)
+    watchlist_rows = db.query(WatchlistItem).filter_by(enabled=True).all()
+    watchlist_syms = [w.symbol for w in watchlist_rows]
+    holdings_map = provider.load_watchlist_holdings_map(watchlist_syms)
+    portfolio_holdings = [
+        {
+            "symbol": w.symbol,
+            "asset_class": w.asset_class,
+            "is_holding": bool(w.is_holding),
+            "target_weight": w.target_weight,
+        }
+        for w in watchlist_rows
+        if w.is_holding
+    ]
+    bundle = provider.load_bundle(sym, ac, as_of_date=as_of)
+    snapshot = compute_quant_snapshot(
+        bundle=bundle,
+        provider=provider,
+        horizon=hz,
+        watchlist_holdings=holdings_map,
+        as_of_date=as_of,
+        portfolio_holdings=portfolio_holdings,
+    )
+    rule_eval = evaluate_rules(snapshot=snapshot, bundle=bundle, horizon=hz, config=thresholds)
+    return sym, ac, hz, bundle, snapshot, rule_eval
+
+
+def _parse_claims(raw_claims: Any) -> List[ClaimRef]:
+    parsed: List[ClaimRef] = []
+    for item in raw_claims or []:
+        if not isinstance(item, dict):
+            continue
+        cited_clean: Dict[str, float] = {}
+        for k, v in (item.get("cited_values") or {}).items():
+            try:
+                cited_clean[str(k)] = float(v)
+            except (TypeError, ValueError):
+                continue
+        parsed.append(
+            ClaimRef(
+                text=str(item.get("text") or "").strip(),
+                evidence_refs=[str(r) for r in (item.get("evidence_refs") or []) if str(r).strip()],
+                cited_values=cited_clean,
+            )
+        )
+    return parsed
+
+
+def _tool_get_briefing(args: Dict[str, Any], db: Session, runner: Any) -> Dict[str, Any]:
+    return build_executive_briefing(db)
+
+
+def _tool_manage_watchlist(args: Dict[str, Any], db: Session, runner: Any) -> Dict[str, Any]:
+    action = str(args.get("action") or "list").lower()
+    if action == "list":
+        rows = db.query(WatchlistItem).order_by(WatchlistItem.symbol.asc()).all()
+        return {
+            "count": len(rows),
+            "items": [
+                {
+                    "symbol": r.symbol,
+                    "asset_class": r.asset_class,
+                    "horizon_tag": r.horizon_tag,
+                    "display_name": r.display_name,
+                    "enabled": bool(r.enabled),
+                    "is_holding": bool(r.is_holding),
+                    "target_weight": r.target_weight,
+                    "last_radar_status": r.last_radar_status,
+                    "last_data_date": r.last_data_date.isoformat() if r.last_data_date else None,
+                    "is_data_stale": bool(r.is_data_stale),
+                }
+                for r in rows
+            ],
+        }
+
+    sym = validate_safe_symbol(str(args.get("symbol") or ""))
+    existing = db.query(WatchlistItem).filter_by(symbol=sym).first()
+
+    if action == "add":
+        ac = AssetClass(str(args.get("asset_class") or "STOCK").upper()).value
+        hz = HorizonTag(str(args.get("horizon_tag") or "ALLOCATION").upper()).value
+        if existing is not None:
+            existing.asset_class = ac
+            existing.horizon_tag = hz
+            if "display_name" in args and args["display_name"]:
+                existing.display_name = str(args["display_name"])
+            if "is_holding" in args:
+                existing.is_holding = bool(args["is_holding"])
+            if "target_weight" in args:
+                existing.target_weight = float(args["target_weight"]) if args["target_weight"] is not None else None
+            existing.enabled = True
+            db.commit()
+            return {"status": "updated_existing", "symbol": sym, "asset_class": ac, "horizon_tag": hz}
+
+        row = WatchlistItem(
+            symbol=sym,
+            asset_class=ac,
+            horizon_tag=hz,
+            display_name=str(args.get("display_name") or sym),
+            enabled=bool(args.get("enabled", True)),
+            is_holding=bool(args.get("is_holding", False)),
+            target_weight=float(args["target_weight"]) if args.get("target_weight") is not None else None,
+        )
+        db.add(row)
+        db.commit()
+        return {"status": "added", "symbol": sym, "asset_class": ac, "horizon_tag": hz}
+
+    if action == "update":
+        if existing is None:
+            raise ValueError(f"Watchlist item '{sym}' not found")
+        if "asset_class" in args and args["asset_class"]:
+            existing.asset_class = AssetClass(str(args["asset_class"]).upper()).value
+        if "horizon_tag" in args and args["horizon_tag"]:
+            existing.horizon_tag = HorizonTag(str(args["horizon_tag"]).upper()).value
+        if "display_name" in args and args["display_name"] is not None:
+            existing.display_name = str(args["display_name"])
+        if "is_holding" in args and args["is_holding"] is not None:
+            existing.is_holding = bool(args["is_holding"])
+        if "target_weight" in args:
+            existing.target_weight = float(args["target_weight"]) if args["target_weight"] is not None else None
+        if "enabled" in args and args["enabled"] is not None:
+            existing.enabled = bool(args["enabled"])
+        db.commit()
+        return {
+            "status": "updated",
+            "symbol": existing.symbol,
+            "asset_class": existing.asset_class,
+            "horizon_tag": existing.horizon_tag,
+            "is_holding": bool(existing.is_holding),
+            "target_weight": existing.target_weight,
+            "enabled": bool(existing.enabled),
+        }
+
+    if action == "remove":
+        if existing is None:
+            return {"status": "not_found", "symbol": sym}
+        db.delete(existing)
+        db.commit()
+        return {"status": "removed", "symbol": sym}
+
+    raise ValueError(f"Unsupported watchlist action: {action}")
+
+
+def _tool_fetch_market_data(args: Dict[str, Any], db: Session, runner: Any) -> Dict[str, Any]:
+    sym = validate_safe_symbol(str(args.get("symbol") or ""))
+    ac = AssetClass(str(args.get("asset_class") or "STOCK").upper())
+    force = bool(args.get("force", False))
+    provider = UserFeedDataProvider(_get_feeds_dir(runner), db_session=db, auto_fetch=True)
+    return provider.ensure_market_data(sym, asset_class=ac, force=force)
+
+
+def _tool_compute_quant(args: Dict[str, Any], db: Session, runner: Any) -> Dict[str, Any]:
+    sym, ac, hz, bundle, snapshot, rule_eval = _compute_context(
+        db=db,
+        feeds_dir=_get_feeds_dir(runner),
+        symbol=str(args.get("symbol") or ""),
+        asset_class_str=str(args.get("asset_class") or "STOCK"),
+        horizon_str=str(args.get("horizon_tag") or "ALLOCATION"),
+        as_of_raw=args.get("as_of_date"),
+    )
+    snap_dict = snapshot.model_dump(mode="json")
+    rule_dict = rule_eval.model_dump(mode="json")
+    return {
+        "symbol": sym,
+        "asset_class": ac.value,
+        "horizon_tag": hz.value,
+        "as_of_date": snap_dict["as_of_date"],
+        "last_bar_date": snap_dict["last_bar_date"],
+        "sample_days": snap_dict["sample_days"],
+        "is_data_stale": snap_dict["is_data_stale"],
+        "latest_close": snap_dict["latest_close"],
+        "most_correlated_symbol": snap_dict.get("most_correlated_symbol"),
+        "metrics": snap_dict["metrics"],
+        "rule_eval": rule_dict,
+        "events_count": len(bundle.events),
+        "macro_events_count": len(bundle.macro_events),
+        "events": [
+            {"doc_id": e.doc_id, "date": e.date.isoformat(), "title": e.title, "impact_level": e.impact_level}
+            for e in (bundle.events + bundle.macro_events)[:12]
+        ],
+    }
+
+
+_SCOPE_TO_DIMS = {
+    "options_gex": ("gex", "vix"),
+    "darkpool": ("darkpool",),
+    "macro": ("vix", "crypto", "cross_asset"),
+    "pm_haven": ("cross_asset",),
+    "all": ("gex", "vix", "darkpool", "crypto", "cross_asset"),
+}
+
+
+def _tool_get_8524_slice(args: Dict[str, Any], db: Session, runner: Any) -> Dict[str, Any]:
+    scope = str(args.get("scope") or "all").lower()
+    if scope not in _SCOPE_TO_DIMS:
+        raise ValueError(f"Unsupported 8524 scope '{scope}'. Choose from {list(_SCOPE_TO_DIMS.keys())}")
+    symbol = str(args.get("symbol") or "").strip().upper()
+    force = bool(args.get("force", False))
+
+    if not MULTI_RESONANCE_ADAPTER.is_enabled():
+        return {
+            "ok": False,
+            "enabled": False,
+            "scope": scope,
+            "message": "8524 Multi-Resonance adapter is disabled in current environment.",
+        }
+
+    mr = MULTI_RESONANCE_ADAPTER.fetch_scores(force=force)
+    if not mr.get("ok"):
+        return {
+            "ok": False,
+            "enabled": True,
+            "scope": scope,
+            "error": mr.get("error", "8524 unavailable"),
+        }
+
+    raw_dims = mr.get("dimensions") or {}
+    dims_wanted = _SCOPE_TO_DIMS[scope]
+    scoped_dims = {k: raw_dims[k] for k in dims_wanted if k in raw_dims}
+
+    out: Dict[str, Any] = {
+        "ok": True,
+        "enabled": True,
+        "scope": scope,
+        "timestamp": mr.get("timestamp"),
+        "dimensions": scoped_dims,
+    }
+    if scope in ("macro", "pm_haven", "all"):
+        out["resonance"] = mr.get("resonance") or {}
+
+    if symbol and scope in ("options_gex", "all"):
+        sym_gex = MULTI_RESONANCE_ADAPTER.fetch_symbol_gex(symbol, force=force)
+        if sym_gex.get("ok"):
+            out["symbol_gex"] = sym_gex.get("data")
+        else:
+            out["symbol_gex_note"] = f"8524 未追踪 {symbol} 的单标的期权链，已返回全市场基准 GEX。"
+    return out
+
+
+def _tool_pm_regime_diagnostics(args: Dict[str, Any], db: Session, runner: Any) -> Dict[str, Any]:
+    sym, _, _, bundle, snapshot, rule_eval = _compute_context(
+        db=db,
+        feeds_dir=_get_feeds_dir(runner),
+        symbol=str(args.get("symbol") or ""),
+        asset_class_str="PM_ETF",
+        horizon_str="ALLOCATION",
+        as_of_raw=args.get("as_of_date"),
+    )
+    tool = PmRegimeDiagnosticsTool()
+    tool_args = PmRegimeArgs(include_structure_check=bool(args.get("include_structure_check", True)))
+    state = {
+        "symbol": sym,
+        "as_of_date": snapshot.as_of_date.isoformat(),
+        "quant_snapshot": snapshot.model_dump(mode="json"),
+        "_bundle": bundle,
+    }
+    evidence = asyncio.run(tool.run(tool_args, state))
+    return {
+        "symbol": sym,
+        "doc_id": evidence.doc_id,
+        "tool_name": evidence.tool_name,
+        "summary": evidence.summary,
+        "metrics": evidence.metrics,
+        "rule_alerts": [a.model_dump(mode="json") for a in (rule_eval.red_vetoes + rule_eval.yellow_alerts)],
+    }
+
+
+def _tool_get_lessons(args: Dict[str, Any], db: Session, runner: Any) -> Dict[str, Any]:
+    q = db.query(PostMortemLesson)
+    if args.get("asset_class"):
+        q = q.filter(PostMortemLesson.asset_class == str(args["asset_class"]).upper())
+    if args.get("horizon_tag"):
+        q = q.filter(PostMortemLesson.horizon_tag == str(args["horizon_tag"]).upper())
+    limit = max(1, min(20, int(args.get("limit") or 5)))
+    rows = q.order_by(PostMortemLesson.weight.desc(), PostMortemLesson.created_at.desc()).limit(limit).all()
+    return {
+        "count": len(rows),
+        "lessons": [
+            {
+                "id": r.id,
+                "card_id": r.card_id,
+                "symbol": r.symbol,
+                "asset_class": r.asset_class,
+                "horizon_tag": r.horizon_tag,
+                "lesson_type": r.lesson_type,
+                "regime_summary": r.regime_summary,
+                "lesson_text": r.lesson_text,
+                "weight": r.weight,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+            }
+            for r in rows
+        ],
+    }
+
+
+def _tool_run_light_radar(args: Dict[str, Any], db: Session, runner: Any) -> Dict[str, Any]:
+    symbols = args.get("symbols")
+    as_of_raw = args.get("as_of_date")
+    feeds_dir = _get_feeds_dir(runner)
+
+    q = db.query(WatchlistItem).filter_by(enabled=True)
+    if symbols:
+        clean_syms = [validate_safe_symbol(str(s)) for s in symbols]
+        q = q.filter(WatchlistItem.symbol.in_(clean_syms))
+    targets = q.order_by(WatchlistItem.symbol.asc()).all()
+
+    results: List[Dict[str, Any]] = []
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    for item in targets:
+        try:
+            sym, ac, hz, _, snapshot, rule_eval = _compute_context(
+                db=db,
+                feeds_dir=feeds_dir,
+                symbol=item.symbol,
+                asset_class_str=item.asset_class,
+                horizon_str=item.horizon_tag,
+                as_of_raw=as_of_raw,
+            )
+            item.last_radar_status = rule_eval.radar_status
+            item.last_radar_at = now
+            item.last_data_date = snapshot.last_bar_date
+            item.is_data_stale = bool(snapshot.is_data_stale)
+            item.last_radar_summary = {
+                "latest_close": snapshot.latest_close,
+                "sample_days": snapshot.sample_days,
+                "red_vetoes": [v.rule_id for v in rule_eval.red_vetoes],
+                "yellow_alerts": [a.rule_id for a in rule_eval.yellow_alerts],
+            }
+            results.append(
+                {
+                    "symbol": sym,
+                    "asset_class": ac.value,
+                    "radar_status": rule_eval.radar_status,
+                    "forced_high_red": bool(rule_eval.forced_high_red),
+                    "latest_close": snapshot.latest_close,
+                    "last_bar_date": snapshot.last_bar_date.isoformat() if snapshot.last_bar_date else None,
+                    "is_data_stale": bool(snapshot.is_data_stale),
+                    "red_vetoes": [v.rule_id for v in rule_eval.red_vetoes],
+                    "yellow_alerts": [a.rule_id for a in rule_eval.yellow_alerts],
+                }
+            )
+        except Exception as exc:
+            logger.warning("MCP light radar failed for %s: %s", item.symbol, exc)
+            results.append({"symbol": item.symbol, "radar_status": "HIGH_RED", "error": str(exc)})
+    db.commit()
+    return {"scanned": len(results), "results": results}
+
+
+def _tool_verify_provenance(args: Dict[str, Any], db: Session, runner: Any) -> Dict[str, Any]:
+    sym, _, _, bundle, snapshot, _ = _compute_context(
+        db=db,
+        feeds_dir=_get_feeds_dir(runner),
+        symbol=str(args.get("symbol") or ""),
+        asset_class_str=str(args.get("asset_class") or "STOCK"),
+        horizon_str=str(args.get("horizon_tag") or "ALLOCATION"),
+        as_of_raw=args.get("as_of_date"),
+    )
+    claims = _parse_claims(args.get("claims"))
+    tool_evidence = args.get("tool_evidence") or []
+    issues = verify_provenance(
+        claims=claims,
+        snapshot=snapshot,
+        bundle=bundle,
+        tool_evidence=tool_evidence,
+    )
+    return {
+        "symbol": sym,
+        "as_of_date": snapshot.as_of_date.isoformat(),
+        "provenance_passed": len(issues) == 0,
+        "issues": [i.model_dump(mode="json") for i in issues],
+    }
+
+
+def _tool_save_card(args: Dict[str, Any], db: Session, runner: Any) -> Dict[str, Any]:
+    sym, ac, hz, bundle, snapshot, rule_eval = _compute_context(
+        db=db,
+        feeds_dir=_get_feeds_dir(runner),
+        symbol=str(args.get("symbol") or ""),
+        asset_class_str=str(args.get("asset_class") or "STOCK"),
+        horizon_str=str(args.get("horizon_tag") or "ALLOCATION"),
+        as_of_raw=args.get("as_of_date"),
+    )
+    claims = _parse_claims(args.get("claims"))
+    tool_evidence = args.get("tool_evidence") or []
+    issues = verify_provenance(
+        claims=claims,
+        snapshot=snapshot,
+        bundle=bundle,
+        tool_evidence=tool_evidence,
+    )
+    provenance_passed = len(issues) == 0
+
+    requested_rating = str(args.get("ai_rating") or "MEDIUM_YELLOW").upper()
+    if requested_rating not in {"LOW_GREEN", "MEDIUM_YELLOW", "HIGH_RED"}:
+        raise ValueError(f"Invalid ai_rating: {requested_rating}")
+    effective_rating = "HIGH_RED" if rule_eval.forced_high_red else requested_rating
+
+    executive_summary = str(args.get("executive_summary") or "").strip()
+    if not executive_summary:
+        raise ValueError("executive_summary cannot be empty")
+
+    specialist_notes = args.get("specialist_notes") or []
+    debate_summary = str(args.get("debate_summary") or "").strip()
+    perspectives = args.get("perspectives") or []
+
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    run_id = f"MCP-{sym}-{uuid.uuid4().hex[:8].upper()}"
+    card_id = f"CARD-{sym}-{uuid.uuid4().hex[:8].upper()}"
+
+    snap_dump = snapshot.model_dump(mode="json")
+    rule_dump = rule_eval.model_dump(mode="json")
+    debate_obj = {
+        "symbol": sym,
+        "summary": debate_summary,
+        "rounds": [],
+        "core_divergences": [debate_summary] if debate_summary else [],
+        "downside_liquidity_triggers": [],
+    }
+    payload: Dict[str, Any] = {
+        "card_id": card_id,
+        "run_id": run_id,
+        "symbol": sym,
+        "asset_class": ac.value,
+        "horizon_tag": hz.value,
+        "as_of_date": snapshot.as_of_date.isoformat(),
+        "last_bar_date": snap_dump.get("last_bar_date"),
+        "ai_rating": effective_rating,
+        "forced_high_red": bool(rule_eval.forced_high_red),
+        "provenance_passed": provenance_passed,
+        "llm_mode": "QODER_MCP",
+        "executive_summary": executive_summary,
+        "claims": [c.model_dump(mode="json") for c in claims],
+        "metrics": snap_dump.get("metrics") or {},
+        "red_vetoes": rule_dump.get("red_vetoes") or [],
+        "yellow_alerts": rule_dump.get("yellow_alerts") or [],
+        "quant_snapshot": snap_dump,
+        "rule_eval": rule_dump,
+        "specialist_briefs": specialist_notes,
+        "debate_summary": debate_summary,
+        "debate": debate_obj,
+        "debate_transcript": debate_obj,
+        "perspectives": perspectives,
+        "tool_evidence": tool_evidence,
+        "provenance_issues": [i.model_dump(mode="json") for i in issues],
+    }
+
+    run_row = WorkflowRun(
+        run_id=run_id,
+        symbol=sym,
+        asset_class=ac.value,
+        horizon_tag=hz.value,
+        mode="DEEP_DIVE",
+        status="PENDING_REVIEW",
+        current_node="mcp_save_card",
+        llm_mode="QODER_MCP",
+        focus_note="Generated via Qoder CN MCP v6.0",
+        timeline=[
+            {
+                "node": "mcp_save_card",
+                "label": "Qoder CN MCP 深度体检归档",
+                "status": "DONE",
+                "summary": f"定级={effective_rating} · 溯源={'通过' if provenance_passed else '未通过'}",
+                "finished_at": now.isoformat(),
+            }
+        ],
+        state_json={"card_id": card_id, "source": "QODER_MCP"},
+        started_at=now,
+        finished_at=now,
+    )
+    card_row = RiskCard(
+        card_id=card_id,
+        run_id=run_id,
+        symbol=sym,
+        asset_class=ac.value,
+        horizon_tag=hz.value,
+        as_of_date=snapshot.as_of_date,
+        ai_rating=effective_rating,
+        forced_high_red=bool(rule_eval.forced_high_red),
+        provenance_passed=provenance_passed,
+        llm_mode="QODER_MCP",
+        status="PENDING_REVIEW",
+        card_payload=payload,
+    )
+    db.add(run_row)
+    db.flush()
+    db.add(card_row)
+    db.commit()
+    db.refresh(card_row)
+
+    markdown_path = export_risk_card_markdown(card_row, audit=None)
+
+    return {
+        "card_id": card_row.card_id,
+        "run_id": run_id,
+        "symbol": sym,
+        "ai_rating": effective_rating,
+        "forced_high_red": bool(rule_eval.forced_high_red),
+        "provenance_passed": provenance_passed,
+        "issues": [i.model_dump(mode="json") for i in issues],
+        "status": card_row.status,
+        "markdown_path": markdown_path,
+    }
+
+
+def _tool_submit_decision(args: Dict[str, Any], db: Session, runner: Any) -> Dict[str, Any]:
+    card_id = str(args.get("card_id") or "").strip()
+    decision = str(args.get("decision") or "").strip().upper()
+    notes = str(args.get("notes") or "")
+    override_reason_code = args.get("override_reason_code")
+    invalidation_plan = args.get("invalidation_plan")
+    position_size_pct = args.get("position_size_pct")
+
+    card = submit_human_decision(
+        db=db,
+        card_id=card_id,
+        decision=decision,
+        notes=notes,
+        override_reason_code=override_reason_code,
+        invalidation_plan=invalidation_plan,
+        position_size_pct=position_size_pct,
+    )
+    audit = db.query(ReviewAudit).filter_by(card_id=card.card_id).order_by(ReviewAudit.id.desc()).first()
+    markdown_path = export_risk_card_markdown(card, audit=audit)
+    return {
+        "card_id": card.card_id,
+        "symbol": card.symbol,
+        "status": card.status,
+        "human_decision": card.human_decision,
+        "sha256_hash": audit.sha256_hash if audit else "",
+        "reviewed_at": card.reviewed_at.isoformat() if card.reviewed_at else None,
+        "markdown_path": markdown_path,
+    }
+
+
+def _tool_push_notification(args: Dict[str, Any], db: Session, runner: Any) -> Dict[str, Any]:
+    title = str(args.get("title") or "Solo AI Risk Desk 汇报").strip()
+    body = str(args.get("markdown_body") or "").strip()
+    res = dispatch_event_notification(db, "manual", title, body)
+    return {"dispatched": bool(res), "channels": res or {}}
+
+
+_HANDLERS = {
+    "risk_get_briefing": _tool_get_briefing,
+    "risk_manage_watchlist": _tool_manage_watchlist,
+    "risk_fetch_market_data": _tool_fetch_market_data,
+    "risk_compute_quant": _tool_compute_quant,
+    "risk_get_8524_slice": _tool_get_8524_slice,
+    "risk_pm_regime_diagnostics": _tool_pm_regime_diagnostics,
+    "risk_get_lessons": _tool_get_lessons,
+    "risk_run_light_radar": _tool_run_light_radar,
+    "risk_verify_provenance": _tool_verify_provenance,
+    "risk_save_card": _tool_save_card,
+    "risk_submit_decision": _tool_submit_decision,
+    "risk_push_notification": _tool_push_notification,
+}
+
+
+def dispatch_tool_call(name: str, arguments: Dict[str, Any], db: Session, runner: Any = None) -> Dict[str, Any]:
+    """Execute one of the 12 deterministic MCP tools and return a JSON-serializable dict."""
+    handler = _HANDLERS.get(name)
+    if handler is None:
+        raise KeyError(f"Unknown MCP tool: {name}")
+    return handler(arguments or {}, db, runner)

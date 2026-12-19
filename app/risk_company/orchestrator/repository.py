@@ -152,6 +152,12 @@ def submit_human_decision(
     db.add(audit)
     db.commit()
     db.refresh(card)
+    try:
+        from app.risk_company.export_markdown import export_risk_card_markdown
+
+        export_risk_card_markdown(card, audit=audit)
+    except Exception:
+        pass
     return card
 
 

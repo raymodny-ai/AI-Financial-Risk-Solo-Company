@@ -20,6 +20,7 @@ import uvicorn
 from app.core.config import settings
 from app.models.database import SessionLocal, create_tables
 from app.risk_company.api import risk_router
+from app.risk_company.mcp import mcp_router
 from app.risk_company.data_providers.seed_data import ensure_seed_samples
 from app.risk_company.llm.router import LLMRouter
 from app.risk_company.models import RuleConfig, WatchlistItem
@@ -199,6 +200,12 @@ app.include_router(
     tags=["risk-desk"],
 )
 
+# Mount Dual-Mode MCP Streamable HTTP endpoint (/mcp)
+app.include_router(
+    mcp_router,
+    tags=["mcp"],
+)
+
 # Optionally mount legacy gold-news routes only when explicitly enabled
 _legacy_mounted = False
 if settings.enable_legacy_routes:
@@ -231,6 +238,7 @@ async def api_info():
             "radar": "/api/v1/risk/radar/run",
             "deep_dive": "/api/v1/risk/deep-dive/run",
             "pending_cards": "/api/v1/risk/cards/pending",
+            "mcp": "/mcp",
             "health": "/api/v1/health",
         },
     }

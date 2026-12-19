@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "solo-ai-risk-desk": {
+      "type": "http",
+      "url": "http://127.0.0.1:8080/mcp",
+      "headers": {
+        "X-Client-Name": "qoder-cn-nas"
+      }
+    }
+  }
+}

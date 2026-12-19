@@ -33,6 +33,10 @@ class Settings(BaseSettings):
     multi_resonance_cache_ttl_seconds: int = 60
     enable_fred_macro_adapter: bool = True
 
+    # v6.0 Dual-Mode MCP Server & Markdown/Obsidian Risk Card Archive
+    mcp_allow_lan_no_auth: bool = False
+    obsidian_cards_dir: str = ""
+
     # Founder Secretary IM Push Webhooks (WeCom / DingTalk / Feishu)
     wecom_webhook_url: str = ""
     dingtalk_webhook_url: str = ""
