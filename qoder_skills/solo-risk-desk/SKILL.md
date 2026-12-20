@@ -18,6 +18,10 @@ description: Solo AI Risk Desk v6.0 私人多智能体风控研究公司总控�
    - 暗盘买盘指数 DIX (`scope="darkpool"`) → **仅交由美股个股 / ETF 专家**
    - VIX + Crypto 杠杆 + 跨资产共振总分 (`scope="macro"`) → **仅交由宏观与流动性专家**
    - 跨资产避险与共振 (`scope="pm_haven"`) → **仅交由贵金属 ETF 专家**
+   - **TrendRadar 实时新闻舆情 (`trendradar` MCP)**：同样严守职责隔离——
+     - **华尔街见闻 / 财联社宏观突发与地缘快讯** → 仅交由 **宏观与流动性专家**（严禁把娱乐/八卦热榜塞入风控报告）；
+     - **目标标的与产业链突发催化/利空新闻** → 仅交由 **美股个股专家**（未命中则静默跳过，不硬凑）；
+     - TrendRadar 舆情只作**定性事件催化与 Price-in 佐证**，提交给 `risk_verify_provenance` 的 `cited_values` 必须严格锚定第 1 部门确定性量化指标，严禁把新闻正文中未经核验的数字直接塞进 `cited_values`。
 3. **落盘前强制溯源质检**：调用 `risk_save_card` 之前，**必须**先构造结构化 `claims` 并调用 `risk_verify_provenance`；若 `provenance_passed == false`，必须逐条按 `issues` 修正引用或数值，直到校验通过后才能落盘。
 4. **终审权永归创始人**：在未收到创始人明确口头/文字签发指令（如「批准 CARD-XXX」「否决 XXX」「设为观察」）之前，**严禁**擅自调用 `risk_submit_decision`。当卡片为 `HIGH_RED` 且创始人要求 `APPROVE` 覆写时，必须先向创始人确认 `override_reason_code` 与 `invalidation_plan`（止损/逻辑失效条件）。
 
@@ -25,7 +29,7 @@ description: Solo AI Risk Desk v6.0 私人多智能体风控研究公司总控�
 
 ## 二、常用快捷指令路由
 
-- **「晨报 / 看下待办 / 汇报进度」** → 调用 `risk_get_briefing`，用清晰的分段摘要呈现：待审体检卡、红黄灯预警标的、近期历史教训。
+- **「晨报 / 看下待办 / 汇报进度」** → 调用 `risk_get_briefing`（若已连接 `trendradar` MCP，可顺带拉取华尔街见闻/财联社 Top 5 宏观财经快讯附在晨报末尾），用清晰的分段摘要呈现：待审体检卡、红黄灯预警标的、近期历史教训与今日财经焦点。
 - **「全池扫描 / 跑轻雷达」** → 调用 `risk_run_light_radar`，输出红/黄/绿灯汇总表与过期数据提示。
 - **「加自选 / 标记持仓 / 看监控池」** → 调用 `risk_manage_watchlist`（`list` / `add` / `update` / `remove`）。
 - **「推送到微信/钉钉/飞书」** → 调用 `risk_push_notification`。
@@ -53,12 +57,12 @@ description: Solo AI Risk Desk v6.0 私人多智能体风控研究公司总控�
   - 标的为指数/高 Beta 核心 ETF 或大盘权重股（如 SPY/QQQ/NVDA/TSLA/INTC/GLD）
 - 询问创始人：*「是否按此编组开始分析？如需额外增加视角（例如半导体地缘供应链、财报前瞻等）请直接告诉我。」*
 
-### Step 4：按需加载角色手册并分权拉取 8524 切片
+### Step 4：按需加载角色手册并分权拉取 8524 / TrendRadar 切片
 仅读取本轮上场专家对应的参考手册（按需读取，节约上下文）：
-- 美股个股 → 读取 `references/stock-specialist.md`，调用 `risk_get_8524_slice(scope="darkpool")`
+- 美股个股 → 读取 `references/stock-specialist.md`，调用 `risk_get_8524_slice(scope="darkpool")` + 按需调用 `trendradar` 精准检索该标的/产业链突发催化或利空
 - 宽基/行业 ETF → 读取 `references/etf-specialist.md`，调用 `risk_get_8524_slice(scope="darkpool")`
 - 贵金属 ETF → 读取 `references/pm-etf-specialist.md`，**必须**调用 `risk_pm_regime_diagnostics(symbol)` 与 `risk_get_8524_slice(scope="pm_haven")`
-- 宏观与流动性 → 读取 `references/macro-specialist.md`，调用 `risk_get_8524_slice(scope="macro")`
+- 宏观与流动性 → 读取 `references/macro-specialist.md`，调用 `risk_get_8524_slice(scope="macro")` + 调用 `trendradar` 检索华尔街见闻/财联社最新宏观与地缘快讯
 - 期权微结构与尾险 → 读取 `references/options-gex-specialist.md`，调用 `risk_get_8524_slice(scope="options_gex", symbol=symbol)`
 
 ### Step 5：独立多空对抗 + 三视角合规定级

@@ -6,6 +6,13 @@
       "headers": {
         "X-Client-Name": "qoder-cn-windows"
       }
+    },
+    "trendradar": {
+      "type": "http",
+      "url": "http://192.168.1.190:3333/mcp",
+      "headers": {
+        "X-Client-Name": "qoder-cn-windows"
+      }
     }
   }
 }
