@@ -6,7 +6,9 @@
 ## 专属数据输入（一次取齐微结构全栈）
 1. **强制必调（8524 微结构全栈）**：`risk_get_8524_slice(scope="microstructure", symbol=<标的>)` → 一次性获取 `gex`（含单标的或全市场 Call/Put Wall、Gamma Flip）+ `vix`（现货 VIX 与期限结构倒挂）+ `darkpool`（DIX 机构暗盘净买盘）。
 2. **强制必调（CBOE 真实期权链 Gamma 交叉验证）**：`risk_get_daily_macro_brief(scope="gamma")` → 获取 CBOE 延迟期权链真实自算的 `_NDX`、`QQQ`、`GLD` 净做市商 `$Gamma`（BS 与 CBOE 双口径）、精确 Gamma 翻转位（`flips`）、前 4 大 Put/Call 墙与关键到期日贡献（如四巫日集中到期），与 8524 互相印证。
-3. **第 1 部门技术与尾部量化指标**：`Q-TECH-MA20-DEV`、`Q-TECH-MA60-DEV`、`Q-TECH-MA200-DEV`、`Q-GEN-VOL20`、`Q-GEN-Z60`、`Q-GEN-VAR95`、`Q-GEN-ES95`、`Q-GEN-CURDD`。
+3. **纳指/美股/波段必调（NQ 0DTE 盘中 30 秒高频结构 · 独立口径）**：`risk_get_nq_gamma_brief(refresh=False)` → 获取 `api.niubitrader.com` 约 780 帧 NQ 0DTE 盘中净 Gamma / Vanna / Charm、正负 Gamma 主线时段翻转、折合 NQ 合约等价张数与离价 ≤300 点的可靠 ZGL。
+   - **严守 5 条红线（绝不踩坑）**：① 本数据源与 CBOE 延迟期权链**口径完全独立，严禁混算或混为一谈**；② 必须先核对 `invariant_ok == true`（`net == Σ剖面`）；③ 仅引用离价 ≤300 点的 `last_reliable_zgl`，若 `zgl_reliable_frames == 0` 必须声明本节 ZGL 不可用；④ 若 `iv_divergent == true`（末帧 ATM IV > 50% 临到期发散），必须降调处理末帧数值；⑤ 上游未声明『净』归属，仅可表述为“该侧净多/净空 gamma”，绝不臆断为做市商必然买卖或方向预测。
+4. **第 1 部门技术与尾部量化指标**：`Q-TECH-MA20-DEV`、`Q-TECH-MA60-DEV`、`Q-TECH-MA200-DEV`、`Q-GEN-VOL20`、`Q-GEN-Z60`、`Q-GEN-VAR95`、`Q-GEN-ES95`、`Q-GEN-CURDD`。
 
 ## 四维择时与尾险研判框架
 1. **均线乖离与趋势位置**：

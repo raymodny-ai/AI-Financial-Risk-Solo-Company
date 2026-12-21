@@ -15,6 +15,7 @@ from app.models.database import SessionLocal
 from app.risk_company.data_providers.adapters.capital_market_news import CapitalMarketNewsAdapter
 from app.risk_company.data_providers.adapters.daily_macro_brief import DailyMacroBriefAdapter
 from app.risk_company.data_providers.adapters.google_trends import GoogleTrendsFinanceAdapter
+from app.risk_company.data_providers.adapters.nq_gamma_brief import NqGammaBriefAdapter
 from app.risk_company.data_providers.adapters.pm_intel_feeds import PmIntelFeedsAdapter
 from app.risk_company.data_providers.provider import UserFeedDataProvider
 from app.risk_company.data_providers.schemas import AssetClass, HorizonTag
@@ -164,6 +165,21 @@ class RiskScheduler:
         except Exception as exc:
             logger.warning("Daily 08:00 ET capital news sync failed: %s", exc)
 
+    def _job_daily_nq_gamma_brief_sync(self) -> None:
+        """Zero-LLM Mon-Fri 17:00 America/New_York deterministic NQ 0DTE gamma/vanna/charm/ZGL sync (replaces legacy nq-gamma-brief cron)."""
+        logger.info("Scheduled job: running Mon-Fri 17:00 ET NQ 0DTE gamma brief deterministic sync...")
+        try:
+            res = NqGammaBriefAdapter(feeds_dir=self.runner.feeds_dir).sync_now()
+            logger.info(
+                "Daily NQ Gamma sync finished: ok=%s session=%s gamma_frames=%s invariant_ok=%s",
+                res.get("ok"),
+                res.get("session"),
+                res.get("gamma_frames"),
+                res.get("invariant_ok"),
+            )
+        except Exception as exc:
+            logger.warning("Daily NQ Gamma sync failed: %s", exc)
+
     def _job_daily_us_macro_brief_sync(self) -> None:
         """Zero-LLM Mon-Fri 10:00 America/New_York deterministic refresh: CBOE 3-chain gamma + 39 FRED + TreasuryDirect + Calendar."""
         logger.info("Scheduled job: running Mon-Fri 10:00 ET US Daily Macro Brief deterministic sync...")
@@ -230,6 +246,12 @@ class RiskScheduler:
             self._job_daily_us_premarket_news_sync,
             CronTrigger(hour=8, minute=0, timezone=ZoneInfo("America/New_York")),
             id="daily_us_premarket_news_sync",
+            replace_existing=True,
+        )
+        self.scheduler.add_job(
+            self._job_daily_nq_gamma_brief_sync,
+            CronTrigger(day_of_week="mon-fri", hour=17, minute=0, timezone=ZoneInfo("America/New_York")),
+            id="daily_nq_gamma_brief_sync",
             replace_existing=True,
         )
         self.scheduler.start()

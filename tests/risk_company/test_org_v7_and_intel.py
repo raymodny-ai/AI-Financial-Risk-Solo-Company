@@ -886,6 +886,132 @@ def test_capital_market_news_5source_adapter_dynamic_pdf_mcp_and_secretary(tmp_p
         fastapi_app.dependency_overrides.clear()
 
 
+@respx.mock
+def test_nq_gamma_brief_adapter_invariants_redlines_mcp_and_secretary(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    from pathlib import Path
+    from fastapi.testclient import TestClient
+
+    from app.core.config import settings
+    from app.models.database import Base, get_db
+    from app.risk_company.agents.secretary import build_executive_briefing
+    from app.risk_company.data_providers.adapters.nq_gamma_brief import (
+        NIUBI_HISTORY_URL,
+        NIUBI_SNAPSHOT_URL,
+        NqGammaBriefAdapter,
+        compute_nq_gamma_report,
+    )
+    from app.risk_company.llm.router import LLMRouter
+    from app.risk_company.orchestrator.runner import RiskWorkflowRunner
+    from main import app as fastapi_app
+
+    # 1. Verify empty gamma frames returns clean FATAL without IndexError crash
+    empty_sum, _ = compute_nq_gamma_report({"gamma": None}, {"trading_session_id": "NQ-2026-12-21-RTH", "frames": []})
+    assert empty_sum["ok"] is False
+    assert any("没有任何带 gamma" in f for f in empty_sum["fatal"])
+
+    # 2. Build 24 synthetic 30s frames (12 positive then 12 negative -> 1 clean regime flip)
+    t_start = datetime(2026, 12, 21, 14, 30, 0, tzinfo=timezone.utc)
+    frames = []
+    for i in range(24):
+        ts = (t_start + timedelta(seconds=30 * i)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        g_val = 2_000_000.0 if i < 12 else -1_500_000.0
+        # Put a reliable ZGL on frame 10 (distance 120 <= 300) and an unreliable ZGL (distance 1400 > 300) on later frames
+        zgl_root = 27880.0 if i <= 10 else 29400.0
+        frames.append(
+            {
+                "input_as_of": ts,
+                "current_forward": 28000.0,
+                "atm_iv": 0.62 if i == 23 else 0.18,
+                "gamma": {
+                    "net_usd_per_1pct": g_val,
+                    "profile": {"strikes": [27500.0, 28000.0, 28500.0], "total_usd_per_1pct": [g_val * 0.2, g_val * 0.5, g_val * 0.3]},
+                },
+                "vanna": {
+                    "net_usd_per_1vol_point": 50_000.0,
+                    "profile": {"strikes": [28000.0], "total_usd_per_1vol_point": [50_000.0]},
+                },
+                "charm": {
+                    "net_usd_per_day": -80_000.0,
+                    "profile": {"strikes": [28000.0], "total_usd_per_day": [-80_000.0]},
+                },
+                "zgl": {"baseline_selected_root": zgl_root, "iv_sensitivity_band": {"low": 27820.0, "high": 27940.0}},
+                "regime": {"label": "positive_gamma" if g_val > 0 else "negative_gamma", "p_positive_gamma": 0.9 if g_val > 0 else 0.1},
+                "structure_levels": {"support": 27600.0, "resistance": 28300.0},
+            }
+        )
+
+    # 3. Verify mathematical invariant catches drift when net != sum(profile)
+    bad_frames = json.loads(json.dumps(frames))
+    bad_frames[0]["gamma"]["net_usd_per_1pct"] = 9_999_999.0
+    bad_sum, _ = compute_nq_gamma_report({"gamma": None}, {"trading_session_id": "NQ-2026-12-21-RTH", "frames": bad_frames})
+    assert bad_sum["ok"] is False
+    assert bad_sum["invariant_violations"] == 1
+
+    # 4. Mock live API & verify full sync_now + red-line notes + MCP #21 + Secretary integration
+    respx.get(NIUBI_SNAPSHOT_URL).mock(return_value=httpx.Response(200, json={"gamma": None}))
+    respx.get(NIUBI_HISTORY_URL).mock(
+        return_value=httpx.Response(200, json={"trading_session_id": "NQ-2026-12-21-RTH", "frames": frames})
+    )
+
+    feeds = tmp_path / "feeds"
+    adapter = NqGammaBriefAdapter(feeds_dir=feeds)
+    res = adapter.sync_now()
+    assert res["ok"] is True
+    assert res["invariant_ok"] is True
+    assert res["gamma_frames"] == 24
+    assert res["flips"] == 1
+    assert res["iv_divergent"] is True
+    assert res["zgl_reliable_frames"] == 11
+    assert res["last_reliable_zgl"]["level"] == 27880.0
+    assert any("snapshot.gamma=null" in n for n in res["notes"])
+    assert any("临到期 IV 发散" in n for n in res["notes"])
+    assert Path(res["markdown_path"]).exists()
+
+    db_path = tmp_path / "nqg_mcp.db"
+    engine = create_engine(f"sqlite:///{db_path}", connect_args={"check_same_thread": False})
+    import app.risk_company.models  # noqa: F401
+    Base.metadata.create_all(bind=engine)
+    SessionLocal = sessionmaker(bind=engine)
+
+    def _override_db():
+        db = SessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    monkeypatch.setattr(settings, "mcp_allow_lan_no_auth", True)
+    monkeypatch.setattr(settings, "user_feeds_dir", str(feeds))
+    fastapi_app.dependency_overrides[get_db] = _override_db
+    fastapi_app.state.risk_runner = RiskWorkflowRunner(SessionLocal, feeds, LLMRouter(provider="none"))
+    try:
+        client = TestClient(fastapi_app)
+        r = client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "risk_get_nq_gamma_brief", "arguments": {"refresh": False}},
+            },
+        )
+        assert r.status_code == 200
+        payload = json.loads(r.json()["result"]["content"][0]["text"])
+        assert payload["ok"] is True
+        assert payload["session"] == "NQ-2026-12-21-RTH"
+        assert "严禁混用" in payload["methodology_guard"]
+
+        with SessionLocal() as db:
+            brief = build_executive_briefing(db)
+            assert brief["nq_gamma_snapshot"]["session"] == "NQ-2026-12-21-RTH"
+            assert brief["nq_gamma_snapshot"]["flips"] == 1
+            assert "NQ 0DTE" in brief["summary_markdown"]
+    finally:
+        fastapi_app.dependency_overrides.clear()
+
+
+
 
 
 

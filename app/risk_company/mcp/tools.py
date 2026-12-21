@@ -1,4 +1,4 @@
-"""20 deterministic MCP tools exposing the Solo AI Risk Desk v7.0 kernel to Qoder CN & MCP clients."""
+"""21 deterministic MCP tools exposing the Solo AI Risk Desk v7.0 kernel to Qoder CN & MCP clients."""
 from __future__ import annotations
 
 import asyncio
@@ -24,6 +24,7 @@ from app.risk_company.data_providers.adapters.daily_macro_brief import DailyMacr
 from app.risk_company.data_providers.adapters.google_trends import GoogleTrendsFinanceAdapter
 from app.risk_company.data_providers.adapters.mirofish import MIROFISH_ADAPTER
 from app.risk_company.data_providers.adapters.multi_resonance import MULTI_RESONANCE_ADAPTER
+from app.risk_company.data_providers.adapters.nq_gamma_brief import NqGammaBriefAdapter
 from app.risk_company.data_providers.adapters.pm_intel_feeds import PmIntelFeedsAdapter
 from app.risk_company.data_providers.adapters.worldmonitor import WORLDMONITOR_ADAPTER
 from app.risk_company.data_providers.provider import UserFeedDataProvider
@@ -346,6 +347,25 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "description": "是否立即重新联网抓取 5 源并重生成当日 JSON + Markdown + A4 PDF",
                 },
                 "limit": {"type": "integer", "default": 20, "minimum": 1, "maximum": 30},
+            },
+        },
+    },
+    {
+        "name": "risk_get_nq_gamma_brief",
+        "description": "（专供微结构择时官与首席执行秘书）获取 niubitrader.com NQ 0DTE 盘中 30 秒高频 Gamma / Vanna / Charm / ZGL（离价≤300点可靠帧）与 net==Σ剖面 自检结果。注意：本口径与 daily-market-brief 的 CBOE 延迟期权链完全独立，严禁混用；『净』归属未声明，仅读作该侧净多/净空 gamma。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "refresh": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "是否立即联网拉取 api.niubitrader.com 全节 ~7-10MB session-history 重算并落盘 .md/.json",
+                },
+                "include_markdown": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "是否附带完整中文数据骨架 Markdown 原文（默认 false 仅返回紧凑指标与 15 行摘要）",
+                },
             },
         },
     },
@@ -1090,6 +1110,23 @@ def _tool_get_capital_market_news(args: Dict[str, Any], db: Session, runner: Any
     }
 
 
+def _tool_get_nq_gamma_brief(args: Dict[str, Any], db: Session, runner: Any) -> Dict[str, Any]:
+    adapter = NqGammaBriefAdapter(feeds_dir=_get_feeds_dir(runner))
+    refresh = bool(args.get("refresh", False))
+    include_md = bool(args.get("include_markdown", False))
+
+    data = adapter.load_latest()
+    if refresh or not data.get("ok"):
+        data = adapter.sync_now()
+
+    out = dict(data)
+    if include_md and out.get("markdown_path"):
+        md_p = Path(out["markdown_path"])
+        if md_p.exists():
+            out["markdown"] = md_p.read_text(encoding="utf-8", errors="ignore")
+    return out
+
+
 _HANDLERS = {
     "risk_get_briefing": _tool_get_briefing,
     "risk_manage_watchlist": _tool_manage_watchlist,
@@ -1111,11 +1148,12 @@ _HANDLERS = {
     "risk_get_google_trends_finance": _tool_get_google_trends_finance,
     "risk_get_daily_macro_brief": _tool_get_daily_macro_brief,
     "risk_get_capital_market_news": _tool_get_capital_market_news,
+    "risk_get_nq_gamma_brief": _tool_get_nq_gamma_brief,
 }
 
 
 def dispatch_tool_call(name: str, arguments: Dict[str, Any], db: Session, runner: Any = None) -> Dict[str, Any]:
-    """Execute one of the 20 deterministic MCP tools and return a JSON-serializable dict."""
+    """Execute one of the 21 deterministic MCP tools and return a JSON-serializable dict."""
     handler = _HANDLERS.get(name)
     if handler is None:
         raise KeyError(f"Unknown MCP tool: {name}")

@@ -16,6 +16,7 @@ from app.core.config import settings
 from app.risk_company.data_providers.adapters.capital_market_news import CapitalMarketNewsAdapter
 from app.risk_company.data_providers.adapters.daily_macro_brief import DailyMacroBriefAdapter
 from app.risk_company.data_providers.adapters.google_trends import GoogleTrendsFinanceAdapter
+from app.risk_company.data_providers.adapters.nq_gamma_brief import NqGammaBriefAdapter
 from app.risk_company.data_providers.adapters.pm_intel_feeds import PmIntelFeedsAdapter
 from app.risk_company.data_providers.provider import UserFeedDataProvider
 from app.risk_company.data_providers.schemas import AssetClass, HorizonTag, validate_safe_symbol
@@ -324,6 +325,33 @@ def _build_capital_news_snapshot(feeds_dir: Optional[str | Path] = None) -> Dict
     }
 
 
+def _build_nq_gamma_snapshot(feeds_dir: Optional[str | Path] = None) -> Dict[str, Any]:
+    """Load compact NQ 0DTE intraday gamma/ZGL summary (niubitrader methodology, isolated from CBOE)."""
+    adapter = NqGammaBriefAdapter(feeds_dir=feeds_dir)
+    latest = adapter.load_latest()
+    if not latest or not latest.get("ok"):
+        return {}
+    sg = (latest.get("stats") or {}).get("gamma") or {}
+    lf = latest.get("last_frame") or {}
+    return {
+        "session": latest.get("session"),
+        "day_et": latest.get("day_et"),
+        "gamma_frames": latest.get("gamma_frames", 0),
+        "invariant_ok": bool(latest.get("invariant_ok", False)),
+        "iv_divergent": bool(latest.get("iv_divergent", False)),
+        "last_forward": lf.get("current_forward"),
+        "contracts_equivalent": lf.get("contracts_equivalent"),
+        "gamma_median_usd": sg.get("median"),
+        "gamma_last_usd": sg.get("last"),
+        "gamma_share_pos": sg.get("share_pos"),
+        "flips": latest.get("flips", 0),
+        "zgl_reliable_frames": latest.get("zgl_reliable_frames", 0),
+        "last_reliable_zgl": latest.get("last_reliable_zgl"),
+        "structure_levels": latest.get("structure_levels") or {},
+        "markdown_path": latest.get("markdown_path"),
+    }
+
+
 def build_executive_briefing(db: Session) -> Dict[str, Any]:
     """Assemble zero-token structured executive briefing for Web Secretary Office and IM push."""
     pending_cards = (
@@ -473,6 +501,17 @@ def build_executive_briefing(db: Session) -> Dict[str, Any]:
             assets_s = ",".join((it.get("affected_assets") or ["MACRO"])[:3])
             lines.append(f"- `{it.get('source')}` [{assets_s}] {str(it.get('headline') or '')[:95]}")
 
+    nq_gamma = _build_nq_gamma_snapshot()
+    if nq_gamma:
+        zgl = nq_gamma.get("last_reliable_zgl") or {}
+        zgl_s = f"末可靠ZGL `{zgl.get('level')}`" if zgl.get("level") is not None else "ZGL全节不可靠"
+        pos_pct = round(float(nq_gamma["gamma_share_pos"]) * 100) if nq_gamma.get("gamma_share_pos") is not None else "--"
+        iv_warn = " ⚠️临到期IV发散" if nq_gamma.get("iv_divergent") else ""
+        lines.append(
+            f"\n**⚡ NQ 0DTE 盘中净 Gamma（niubitrader 独立口径 · `{nq_gamma.get('session')}` · {nq_gamma.get('gamma_frames')} 帧 · 不变式{'通过' if nq_gamma.get('invariant_ok') else '异常'}{iv_warn}）：**\n"
+            f"- 末帧 NQ `{nq_gamma.get('last_forward')}` · 正帧占比 `{pos_pct}%` · 日内翻转 `{nq_gamma.get('flips')}` 次 · 折 `{nq_gamma.get('contracts_equivalent')}` 张 NQ 等价 · {zgl_s}"
+        )
+
     return {
         "counts": {
             "awaiting_dispatch": len(awaiting_list),
@@ -490,6 +529,7 @@ def build_executive_briefing(db: Session) -> Dict[str, Any]:
         "google_trends_snapshot": gt_snap,
         "daily_macro_brief_snapshot": macro_brief,
         "capital_news_snapshot": cap_news,
+        "nq_gamma_snapshot": nq_gamma,
         "recent_lessons": [
             {"symbol": ls.symbol, "lesson_type": ls.lesson_type, "lesson_text": ls.lesson_text}
             for ls in recent_lessons
@@ -729,6 +769,30 @@ async def handle_secretary_chat(
             reply_parts.append("\n".join(cn_lines))
         else:
             reply_parts.append(f"⚠️ 5 源资本市场新闻抓取失败（{cn_res.get('error')}），已保留上次缓存。")
+
+    # 2a-nqg. Secretary default ownership: NQ 0DTE intraday gamma/vanna/charm/ZGL (niubitrader)
+    if any(k in low for k in ("nq gamma", "niubitrader", "0dte", "zgl", "净gamma", "净 gamma", "净暴露")):
+        feeds_dir = getattr(runner, "feeds_dir", None) or settings.user_feeds_dir
+        nq_adapter = NqGammaBriefAdapter(feeds_dir=feeds_dir)
+        force_nq = any(k in clean_msg for k in ("刷新", "更新", "同步", "重跑")) or not (nq_adapter.reports_dir / "latest.json").exists()
+        nq_data = await asyncio.to_thread(nq_adapter.sync_now) if force_nq else nq_adapter.load_latest()
+        actions.append(
+            {
+                "tool": "nq_gamma_brief",
+                "status": "ok" if nq_data.get("ok") else "error",
+                "detail": f"session={nq_data.get('session')}, frames={nq_data.get('gamma_frames')}",
+            }
+        )
+        if nq_data.get("ok"):
+            nq_lines = [
+                f"⚡ **首席执行秘书 · NQ 0DTE 盘中净暴露摘要（`{nq_data.get('session')}` · niubitrader 独立口径）**"
+            ]
+            for dln in (nq_data.get("digest_lines") or [])[:10]:
+                nq_lines.append(f"- {dln}")
+            nq_lines.append(f"- ⚠️ {nq_data.get('methodology_guard', '')}")
+            reply_parts.append("\n".join(nq_lines))
+        else:
+            reply_parts.append(f"⚠️ NQ Gamma 简报获取异常（{nq_data.get('fatal') or nq_data.get('error')}）。")
 
     # 2b. Fetch online market data
     if any(k in clean_msg for k in ("拉取行情", "拉行情", "更新行情", "更新数据", "拉取")) and symbols:
