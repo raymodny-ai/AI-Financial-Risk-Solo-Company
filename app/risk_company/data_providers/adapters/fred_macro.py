@@ -16,16 +16,38 @@ from app.risk_company.data_providers.provider import _atomic_write_csv
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_FRED_SERIES = ("DFII10", "DTWEXBGS", "VIXCLS")
+DEFAULT_FRED_SERIES = (
+    "DFII10",       # 10Y TIPS Real Yield
+    "DTWEXBGS",     # Broad Trade-Weighted USD Index
+    "VIXCLS",       # CBOE VIX Close
+    "T10YIE",       # 10Y Breakeven Inflation Rate
+    "DGS10",        # 10Y Treasury Nominal Yield
+    "DGS2",         # 2Y Treasury Nominal Yield
+    "T10Y2Y",       # 10Y-2Y Yield Curve Spread
+    "DCOILWTICO",   # WTI Crude Oil Spot
+    "DEXCHUS",      # USD/CNY Exchange Rate (RMB Gold FX Effect)
+    "BAMLH0A0HYM2", # US High Yield Corporate Bond OAS (BIS Financial Conditions)
+)
 FRED_CSV_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv"
+
+
+def resolve_configured_fred_series() -> tuple[str, ...]:
+    """Return built-in FRED series plus any extra comma-separated IDs in settings.fred_extra_series."""
+    extra_raw = str(getattr(settings, "fred_extra_series", "") or "")
+    extras = [s.strip().upper() for s in extra_raw.split(",") if s.strip()]
+    return tuple(dict.fromkeys([*DEFAULT_FRED_SERIES, *extras]))
 
 
 class FredMacroAdapter(ExternalFeedAdapter):
     """Fetches public macro reference series from FRED without requiring an API key."""
 
     adapter_id = "fred_macro_public"
-    display_name = "FRED 公开宏观数据源 (免 Key)"
-    description = "自动拉取并缓存 10Y 实际利率 (DFII10)、广义美元指数 (DTWEXBGS) 与 VIX (VIXCLS) 至 user_feeds/reference/，直接赋能贵金属与宏观部门。"
+    display_name = "FRED 公开宏观数据源 (免 Key · 可扩展)"
+    description = (
+        "自动拉取并缓存 10Y 实际利率(DFII10)、盈亏平衡通胀(T10YIE)、美债曲线(DGS10/DGS2/T10Y2Y)、"
+        "广义美元(DTWEXBGS)、VIX(VIXCLS)、WTI原油(DCOILWTICO)、人民币汇率(DEXCHUS)与高收益信用利差(BAMLH0A0HYM2)"
+        "及自定义扩展序列至 user_feeds/reference/，全面赋能贵金属与宏观部门。"
+    )
     category = "macro"
 
     def __init__(
@@ -95,7 +117,7 @@ class FredMacroAdapter(ExternalFeedAdapter):
         return {"ok": ok, "source": self.adapter_id, "synced": synced, "errors": errors}
 
     def sync_now(self) -> Dict[str, Any]:
-        return self.sync_series()
+        return self.sync_series(resolve_configured_fred_series())
 
     def status_summary(self) -> Dict[str, Any]:
         return {

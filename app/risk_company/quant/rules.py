@@ -131,6 +131,27 @@ def evaluate_rules(
                     evidence_refs=["Q-TECH-MA20-DEV", "Q-PM-VOL-SPIKE"],
                 )
             )
+        tips_lvl = snapshot.get_value("Q-PM-TIPS-LEVEL")
+        if tips_lvl is not None and tips_lvl >= 2.5:
+            yellow_alerts.append(
+                RuleTrigger(
+                    rule_id="R-PM-TIPS-HIGH-ZONE",
+                    severity="YELLOW_ALERT",
+                    message=f"10Y TIPS 实际利率达 {tips_lvl:.2f}%（≥2.50% 重锚高压区），无息资产机会成本显著承压",
+                    evidence_refs=["Q-PM-TIPS-LEVEL"],
+                )
+            )
+        vix_corr = snapshot.get_value("Q-PM-VIX-CORR60")
+        haven_brk = snapshot.get_value("Q-PM-HAVEN-BREAKDOWN")
+        if vix_corr is not None and vix_corr <= -0.15 and haven_brk == 1.0:
+            yellow_alerts.append(
+                RuleTrigger(
+                    rule_id="R-PM-HAVEN-VIX-INV",
+                    severity="YELLOW_ALERT",
+                    message=f"紧缩/强平导致贵金属避险失效（对VIX相关={vix_corr:.2f} 且对SPY>0.4），勿单押黄金对冲股市尾险",
+                    evidence_refs=["Q-PM-VIX-CORR60", "Q-PM-HAVEN-BREAKDOWN"],
+                )
+            )
         if horizon == HorizonTag.SWING:
             macro_days = snapshot.get_value("Q-PM-MACRO-DAYS")
             if macro_days is not None and macro_days <= cfg.pm_swing_macro_days:

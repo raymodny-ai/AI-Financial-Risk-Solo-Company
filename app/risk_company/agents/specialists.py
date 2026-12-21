@@ -12,7 +12,12 @@ from app.risk_company.agents.context_compact import (
     compact_rules_for_llm,
     filter_metrics_for_seat,
 )
-from app.risk_company.agents.registry import SEAT_REGISTRY, register_seat
+from app.risk_company.agents.registry import (
+    SEAT_REGISTRY,
+    normalize_seat_ids,
+    register_seat,
+    resolve_canonical_seat_id,
+)
 from app.risk_company.agents.schemas import (
     CustomSpecialistSpec,
     DispatchPlan,
@@ -182,9 +187,11 @@ class _CoreSpecialistSeat(AgentSeat):
 
 
 @register_seat
-class PmEtfSpecialistSeat(_CoreSpecialistSeat):
-    seat_id = "pm_etf_specialist"
-    display_name = "贵金属专职Agent"
+class PmRegimeSpecialistSeat(_CoreSpecialistSeat):
+    """Vertical Seat #3: Precious Metals dual-dimension Regime, GSR, & structural risk officer."""
+
+    seat_id = "pm_regime_specialist"
+    display_name = "贵金属Regime与结构官"
     primary_asset_class = AssetClass.PM_ETF
     cross_flag_key = "pm_light"
     allowed_tools = ("macro_calendar_lookup", "pm_regime_diagnostics")
@@ -198,15 +205,29 @@ class PmEtfSpecialistSeat(_CoreSpecialistSeat):
         struct_type = bundle.metadata.structure_type if bundle else None
         refs = _valid_metric_refs(
             snap,
-            ["Q-PM-TIPS-CORR60", "Q-PM-DXY-CORR60", "Q-PM-GSR", "Q-PM-GSR-Z60", "Q-PM-VOL-SPIKE", "Q-PM-PREM", "Q-GEN-VOL20"],
+            [
+                "Q-PM-TIPS-LEVEL",
+                "Q-PM-TIPS-CORR60",
+                "Q-PM-DXY-CORR60",
+                "Q-PM-VIX-CORR60",
+                "Q-PM-OIL-CORR60",
+                "Q-PM-GSR",
+                "Q-PM-GSR-Z60",
+                "Q-PM-VOL-SPIKE",
+                "Q-GEN-VOL20",
+            ],
         ) + event_ids[:1]
         risks = []
         if struct_type == "LEVERAGED":
             risks.append("标的使用杠杆/衍生品结构，存在长期波动率损耗与每日再平衡偏离。")
         elif struct_type == "FUTURES":
             risks.append("标的为期货型贵金属 ETF，须严密监控升水展期年化损耗。")
-        if snap.get_value("Q-PM-HAVEN-BREAKDOWN") == 1.0:
-            risks.append("与美股 SPY 60日相关性转正(>0.4)，避险对冲属性阶段性减弱。")
+        tips_lvl = snap.get_value("Q-PM-TIPS-LEVEL")
+        if tips_lvl is not None and tips_lvl >= 2.5:
+            risks.append(f"10Y TIPS 实际利率达 {tips_lvl:.2f}%（≥2.5% 重锚高压区），持有无息贵金属机会成本显著承压。")
+        vix_corr = snap.get_value("Q-PM-VIX-CORR60")
+        if (vix_corr is not None and vix_corr <= -0.15) or snap.get_value("Q-PM-HAVEN-BREAKDOWN") == 1.0:
+            risks.append("避险相关性失效警示（对SPY转正或对VIX转负），紧缩与强平期勿单押黄金对冲股市尾险。")
         gsr_z = snap.get_value("Q-PM-GSR-Z60")
         if gsr_z is not None and abs(gsr_z) >= 2.0:
             risks.append(f"金银比 60日 Z-Score={gsr_z:.2f} 处于极端偏离区间，警惕均值回归与金银轮动回撤。")
@@ -215,22 +236,24 @@ class PmEtfSpecialistSeat(_CoreSpecialistSeat):
         if (vol_spike is not None and vol_spike >= 1.8) or (ma20_dev is not None and ma20_dev >= 8.0):
             risks.append(f"短期脉冲过热（20日乖离={ma20_dev}% · 5D/60D波动突增={vol_spike}x），严防避险情绪退潮后急跌。")
         if not risks:
-            risks.append(f"贵金属维度({horizon_cn})需持续关注实际利率、美元指数与央行购金/地缘避险溢价切换。")
+            risks.append(f"贵金属维度({horizon_cn})需持续跟踪一阶差分实际利率/美元锚、VIX 避险拐点及人民币汇率效应。")
         return SpecialistReport(
             department_role=self.display_name,
             focus_mode=focus_mode,
-            summary=f"[{focus_mode}] 从贵金属宏观驱动、金银比与结构风险视角评估 {snap.symbol}（底层结构：{struct_type or '参考对照'}）。",
+            summary=f"[{focus_mode}] 从双维宏观 Regime、三条件避险有效性、真金银比与结构风险视角评估 {snap.symbol}（底层结构：{struct_type or '参考对照'}）。",
             key_risks=risks,
-            buffers=["结合金银比 (Q-PM-GSR)、实际利率相关性 (Q-PM-TIPS-CORR60) 与 20日均线偏离度设置动态止损锚点。"],
-            key_assumptions=["假设美债实际利率与美元未出现单边极端飙升，且实物交割/套利机制正常运行。"],
+            buffers=["紧盯 10Y TIPS 2.5%/2.0% 水位与 VIX 相关性由负转正两大回归拐点，同源白银/金矿并入同一贵金属风险预算。"],
+            key_assumptions=["假设不出现能源冲击引发二次鹰派加息叠加股市保证金强平共振。"],
             evidence_refs=refs or ["Q-GEN-VOL20"],
         )
 
 
 @register_seat
-class StockSpecialistSeat(_CoreSpecialistSeat):
-    seat_id = "stock_specialist"
-    display_name = "股票专职Agent"
+class StockFundamentalsSpecialistSeat(_CoreSpecialistSeat):
+    """Vertical Seat #1: US stock fundamentals, earnings gap, valuation & governance officer (zero 8524 noise)."""
+
+    seat_id = "stock_fundamentals_specialist"
+    display_name = "美股基本面与财报排雷官"
     primary_asset_class = AssetClass.STOCK
     cross_flag_key = "stock_light"
     allowed_tools = ("portfolio_corr_check",)
@@ -248,22 +271,24 @@ class StockSpecialistSeat(_CoreSpecialistSeat):
         if bundle and bundle.metadata.fcf_negative_2y:
             risks.append("连续两年自由现金流为负，内生造血能力承压。")
         if not risks:
-            risks.append(f"个股维度({horizon_cn})关注特质残差波动与估值/业绩匹配。")
+            risks.append(f"基本面维度({horizon_cn})关注财报窗口跳空、资本开支周期、资产负债质量与护城河估值。")
         return SpecialistReport(
             department_role=self.display_name,
             focus_mode=focus_mode,
-            summary=f"[{focus_mode}] 从美股公司基本面与治理排雷视角评估 {snap.symbol}。",
+            summary=f"[{focus_mode}] 聚焦美股基本面、财报窗口与治理合规排雷评估 {snap.symbol}（盘口择时已交由微结构择时官）。",
             key_risks=risks,
-            buffers=["日均成交额与流动性尚可支持常规仓位进出。" if (snap.get_value("Q-GEN-ADV20") or 0) >= 5_000_000 else "需严控单日成交占比。"],
+            buffers=["日均成交额与基本面流动性尚可支持常规仓位进出。" if (snap.get_value("Q-GEN-ADV20") or 0) >= 5_000_000 else "需严控单日成交占比。"],
             key_assumptions=["假设不存在未披露的表外负债或突发监管诉讼。"],
             evidence_refs=refs or ["Q-GEN-MDD"],
         )
 
 
 @register_seat
-class EtfSpecialistSeat(_CoreSpecialistSeat):
-    seat_id = "etf_specialist"
-    display_name = "ETF专职Agent"
+class EtfStructureSpecialistSeat(_CoreSpecialistSeat):
+    """Vertical Seat #2: ETF concentration (CR10), premium/discount, fee decay & portfolio overlap officer."""
+
+    seat_id = "etf_structure_specialist"
+    display_name = "ETF结构与组合重叠官"
     primary_asset_class = AssetClass.ETF
     cross_flag_key = "etf_light"
     allowed_tools = ("portfolio_corr_check",)
@@ -273,7 +298,7 @@ class EtfSpecialistSeat(_CoreSpecialistSeat):
         bundle = _bundle_from_state(state)
         focus_mode = self.resolve_focus_mode(state)
         event_ids = [e.doc_id for e in bundle.events[:2]] if bundle else []
-        refs = _valid_metric_refs(snap, ["Q-ETF-PREM", "Q-PM-PREM", "Q-ETF-CR10", "Q-ETF-TE", "Q-GEN-SPREAD"]) + event_ids[:1]
+        refs = _valid_metric_refs(snap, ["Q-ETF-PREM", "Q-ETF-CR10", "Q-ETF-OVERLAP", "Q-ETF-TE", "Q-PORT-MAX-CORR"]) + event_ids[:1]
         risks = []
         prem = snap.get_value("Q-ETF-PREM") or snap.get_value("Q-PM-PREM")
         if prem is not None and prem > 1.0:
@@ -282,65 +307,34 @@ class EtfSpecialistSeat(_CoreSpecialistSeat):
         if cr10 is not None and cr10 > 60:
             risks.append(f"前十大重仓集中度 {cr10:.1f}%，存在表面分散实则重仓集中风险。")
         if not risks:
-            risks.append("需持续监测二级市场买卖价差与底层资产流动性匹配度。")
+            risks.append("需持续监测成分股重仓集中度、二级市场折溢价与既有持仓重叠暴露。")
         return SpecialistReport(
             department_role=self.display_name,
             focus_mode=focus_mode,
-            summary=f"[{focus_mode}] 从 ETF 结构、折溢价及双层流动性错配视角评估 {snap.symbol}。",
+            summary=f"[{focus_mode}] 从 ETF 成分集中度、折溢价、费率衰减及组合重叠度视角评估 {snap.symbol}。",
             key_risks=risks,
-            buffers=["ETF 具备分散单一标的特质风险的基础结构。"],
+            buffers=["ETF 具备分散单一标的特质风险的基础结构，可结合组合相关性矩阵控制总风险预算。"],
             key_assumptions=["假设做市商申赎机制在压力行情下保持正常运作。"],
             evidence_refs=refs or ["Q-GEN-SPREAD"],
         )
 
 
 @register_seat
-class MacroSpecialistSeat(_CoreSpecialistSeat):
-    seat_id = "macro_specialist"
-    display_name = "宏观联动Agent"
-    primary_asset_class = None
-    cross_flag_key = None
-    allowed_tools = ("macro_calendar_lookup", "multi_resonance_lookup")
+class MicrostructureTimingSpecialistSeat(AgentSeat):
+    """Horizontal Seat #4 (ALWAYS ON): Unified technical MA trend + 8524 Darkpool DIX + GEX walls + VIX tail risk."""
 
-    def fallback(self, state: Dict[str, Any]) -> SpecialistReport:
-        snap = _snapshot_from_state(state)
-        bundle = _bundle_from_state(state)
-        macro_ids = [e.doc_id for e in bundle.macro_events[:2]] if bundle else []
-        refs = _valid_metric_refs(snap, ["Q-GEN-SPY-BETA", "Q-GEN-SPY-CORR60", "Q-PM-MACRO-DAYS", "Q-GEN-VAR95"]) + macro_ids
-        var95 = snap.get_value("Q-GEN-VAR95")
-        var95_str = f"{var95}%" if var95 is not None else "暂无"
-        return SpecialistReport(
-            department_role=self.display_name,
-            focus_mode="FULL",
-            summary=f"[FULL] 从美股宏观利率、美元及跨资产波动传导视角评估 {snap.symbol}。",
-            key_risks=[f"宏观窗口倒计时及跨资产相关性波动（95%单日VaR={var95_str}）。"],
-            buffers=["已将美股基准 β 与尾部 ES 纳入量化底座监测。"],
-            key_assumptions=["假设宏观日历事件未引发流动性系统性踩踏。"],
-            evidence_refs=refs or ["Q-GEN-VAR95"],
-        )
-
-
-@register_seat
-class OptionsTailSpecialist(AgentSeat):
-    """Example pluggable seat (default disabled): high-volatility & SWING tail risk analyst."""
-
-    seat_id = "options_tail_specialist"
-    display_name = "期权尾部风险专职Agent"
+    seat_id = "microstructure_timing_specialist"
+    display_name = "市场微结构与择时执行官"
     department = "specialists"
     model_tier = ModelTier.FAST
-    allowed_tools = ("portfolio_corr_check", "macro_calendar_lookup", "multi_resonance_lookup")
-    default_enabled = False
+    allowed_tools = ("portfolio_corr_check", "multi_resonance_lookup")
+    default_enabled = True
 
     def resolve_focus_mode(self, state: Dict[str, Any]) -> str:
-        return "FULL" if state.get("horizon_tag") == "SWING" else "LIGHT_CROSS"
+        return "FULL"
 
     def should_run(self, state: Dict[str, Any]) -> bool:
-        if state.get("horizon_tag") == "SWING":
-            return True
-        snap = _snapshot_from_state(state)
-        vol20 = snap.get_value("Q-GEN-VOL20")
-        z60 = snap.get_value("Q-GEN-Z60")
-        return (vol20 is not None and vol20 >= 30.0) or (z60 is not None and abs(z60) >= 2.0)
+        return True
 
     def build_prompts(self, state: Dict[str, Any], skill_snippets: List[str]) -> Tuple[str, str]:
         snap = _snapshot_from_state(state)
@@ -352,9 +346,10 @@ class OptionsTailSpecialist(AgentSeat):
         if lessons:
             lesson_hint = "\n【历史误判警示】：" + "；".join(str(l.get("lesson_text", ""))[:100] for l in lessons[:3])
         sys_prompt = (
-            f"你是第 2 部门可插拔的【{self.display_name}】（执行深度：{self.resolve_focus_mode(state)}）。"
-            "重点分析高波窗口下的尾部跳跃、95%/99% VaR/ES 扩张与短期偏离反转风险。"
-            "严禁编造数字，evidence_refs 数组中每项只能写纯键名或 doc_id（如 \"Q-GEN-VOL20\"、\"tool:portfolio_corr:GLD\"），严禁写成 \"ID=数值\" 格式，仅列最核心的 3-8 个引用。"
+            f"你是第 2 部门全标的常驻的【{self.display_name}】（执行深度：FULL）。"
+            "你唯一核心职责是回答「现在这个价位能不能买、关键支撑阻力与止损位在哪」："
+            "统一综合均线趋势乖离 (Q-TECH-*)、8524 机构暗盘 DIX (Q-DARKPOOL-DIX)、做市商 Call/Put Wall 与 Gamma Flip (Q-GEX-*)、VIX 倒挂与 95% VaR/ES 尾部跳跃。"
+            "严禁编造数字，evidence_refs 数组中每项只能写纯键名或 doc_id，仅列最核心的 3-8 个引用。"
             f"{lesson_hint}{skill_block}"
         )
         user_prompt = _context_payload(snap, bundle, focus_note, historical_lessons=lessons, state=state, seat_id=self.seat_id)
@@ -362,21 +357,143 @@ class OptionsTailSpecialist(AgentSeat):
 
     def fallback(self, state: Dict[str, Any]) -> SpecialistReport:
         snap = _snapshot_from_state(state)
-        focus_mode = self.resolve_focus_mode(state)
-        refs = _valid_metric_refs(snap, ["Q-GEN-VOL20", "Q-GEN-VAR95", "Q-GEN-ES95", "Q-GEN-CURDD", "Q-GEN-Z60"])
+        refs = _valid_metric_refs(
+            snap,
+            [
+                "Q-TECH-MA20-DEV",
+                "Q-TECH-MA60-DEV",
+                "Q-GEX-CAL",
+                "Q-GEX-PUT-WALL",
+                "Q-GEX-CALL-WALL",
+                "Q-VIX-BACKWARDATION",
+                "Q-DARKPOOL-DIX",
+                "Q-GEN-VOL20",
+                "Q-GEN-ES95",
+            ],
+        )
         vol20 = snap.get_value("Q-GEN-VOL20")
         es95 = snap.get_value("Q-GEN-ES95")
+        gex_cal = snap.get_value("Q-GEX-CAL")
+        dix = snap.get_value("Q-DARKPOOL-DIX")
+        risks = [
+            f"20日年化波动率={vol20 if vol20 is not None else '--'}%，95%尾部预期亏损={es95 if es95 is not None else '--'}%，"
+            f"GEX={gex_cal if gex_cal is not None else '--'}，暗盘DIX={dix if dix is not None else '--'}。"
+        ]
+        if gex_cal is not None and gex_cal < 0:
+            risks.append("当前处于负 Gamma 区间，做市商顺势对冲将放大盘中双向波动与破位速度。")
         return SpecialistReport(
             department_role=self.display_name,
-            focus_mode=focus_mode,
-            summary=f"[{focus_mode}] 从已实现波动率 ({vol20 if vol20 is not None else '--'}%) 与尾部 ES 代理评估 {snap.symbol} 极端跳跃风险。",
-            key_risks=[
-                f"20日年化波动率={vol20 if vol20 is not None else '--'}%，95%尾部预期亏损={es95 if es95 is not None else '--'}%，短周期须防隐含波动率跳升。"
-            ],
-            buffers=["建议结合 95% ES 设置事件前对冲或仓位上限。"],
-            key_assumptions=["当前离线兜底仅依赖历史实现波动率代理（未接入实时期权链 IV 曲面）。"],
+            focus_mode="FULL",
+            summary=f"[FULL] 从均线乖离、8524 暗盘 DIX、做市商 GEX 期权墙与 VIX 尾部结构综合评估 {snap.symbol} 入场择时与止损锚点。",
+            key_risks=risks,
+            buffers=["建议结合 20/60 日均线回踩位、Put Wall 支撑与 95% ES 设定分批挂单与硬止损防线。"],
+            key_assumptions=["假设盘中未发生做市商流动性骤降或隔夜极端跳空击穿止损位。"],
             evidence_refs=refs or ["Q-GEN-VOL20"],
         )
+
+
+@register_seat
+class MacroGeopoliticsSpecialistSeat(_CoreSpecialistSeat):
+    """Horizontal Seat #5 (ALWAYS ON): Macro liquidity, economic calendar, 8524 macro resonance & WorldMonitor geopolitics."""
+
+    seat_id = "macro_geopolitics_specialist"
+    display_name = "宏观流动性与全球地缘官"
+    primary_asset_class = None
+    cross_flag_key = None
+    allowed_tools = ("macro_calendar_lookup", "multi_resonance_lookup")
+
+    def fallback(self, state: Dict[str, Any]) -> SpecialistReport:
+        snap = _snapshot_from_state(state)
+        bundle = _bundle_from_state(state)
+        macro_ids = [e.doc_id for e in bundle.macro_events[:2]] if bundle else []
+        refs = _valid_metric_refs(snap, ["Q-GEN-SPY-BETA", "Q-GEN-SPY-CORR60", "Q-PM-MACRO-DAYS", "Q-RES-SCORE", "Q-GEN-VAR95"]) + macro_ids
+        var95 = snap.get_value("Q-GEN-VAR95")
+        var95_str = f"{var95}%" if var95 is not None else "暂无"
+        return SpecialistReport(
+            department_role=self.display_name,
+            focus_mode="FULL",
+            summary=f"[FULL] 从美元流动性温度、一级宏观日历、8524 共振与 WorldMonitor 全球地缘/航运/能源冲击视角评估 {snap.symbol}。",
+            key_risks=[f"宏观窗口倒计时及跨资产/地缘传导风险（95%单日VaR={var95_str}）。"],
+            buffers=["已将美股基准 β、8524 多源共振与全球航运咽喉监测纳入宏观底座。"],
+            key_assumptions=["假设核心航运通道与一级央行议息未触发流动性踩踏级黑天鹅。"],
+            evidence_refs=refs or ["Q-GEN-VAR95"],
+        )
+
+
+@register_seat
+class SentimentCatalystSpecialistSeat(AgentSeat):
+    """Horizontal Seat #6 (CONDITIONAL): TrendRadar news catalyst & MiroFish multi-agent simulation officer."""
+
+    seat_id = "sentiment_catalyst_specialist"
+    display_name = "舆情催化与群体推演官"
+    department = "specialists"
+    model_tier = ModelTier.FAST
+    allowed_tools = ("macro_calendar_lookup",)
+    default_enabled = True
+
+    def resolve_focus_mode(self, state: Dict[str, Any]) -> str:
+        return "FULL" if state.get("horizon_tag") == "SWING" else "LIGHT_CROSS"
+
+    def should_run(self, state: Dict[str, Any]) -> bool:
+        if state.get("horizon_tag") == "SWING":
+            return True
+        focus_note = str(state.get("focus_note") or "").lower()
+        if any(k in focus_note for k in ("舆情", "催化", "新闻", "推演", "mirofish", "沙盘", "黑天鹅", "sentiment", "news")):
+            return True
+        snap = _snapshot_from_state(state)
+        vol20 = snap.get_value("Q-GEN-VOL20")
+        z60 = snap.get_value("Q-GEN-Z60")
+        ma20_dev = snap.get_value("Q-TECH-MA20-DEV")
+        earn_days = snap.get_value("Q-STK-EARN-DAYS")
+        macro_days = snap.get_value("Q-PM-MACRO-DAYS")
+        if (vol20 is not None and vol20 >= 30.0) or (z60 is not None and abs(z60) >= 1.8):
+            return True
+        if ma20_dev is not None and abs(ma20_dev) >= 8.0:
+            return True
+        if (earn_days is not None and earn_days <= 10) or (macro_days is not None and macro_days <= 10):
+            return True
+        return False
+
+    def build_prompts(self, state: Dict[str, Any], skill_snippets: List[str]) -> Tuple[str, str]:
+        snap = _snapshot_from_state(state)
+        bundle = _bundle_from_state(state)
+        focus_note = str(state.get("focus_note") or "")
+        lessons = state.get("historical_lessons") or []
+        skill_block = "\n\n【专业分析技能框架】\n" + "\n\n".join(skill_snippets) if skill_snippets else ""
+        lesson_hint = ""
+        if lessons:
+            lesson_hint = "\n【历史误判警示】：" + "；".join(str(l.get("lesson_text", ""))[:100] for l in lessons[:3])
+        sys_prompt = (
+            f"你是第 2 部门按需唤醒的【{self.display_name}】（执行深度：{self.resolve_focus_mode(state)}）。"
+            "聚焦评估突发新闻/产业链催化、情绪拥挤度与 Price-in 程度；遇重大政策/地缘/财报冲击时判断是否需要启动 MiroFish 群体沙盘推演。"
+            "严禁编造数字，所有引用必须来自 quant_metrics 或 events/tool_evidence 的 doc_id。"
+            f"{lesson_hint}{skill_block}"
+        )
+        user_prompt = _context_payload(snap, bundle, focus_note, historical_lessons=lessons, state=state, seat_id=self.seat_id)
+        return sys_prompt, user_prompt
+
+    def fallback(self, state: Dict[str, Any]) -> SpecialistReport:
+        snap = _snapshot_from_state(state)
+        bundle = _bundle_from_state(state)
+        event_ids = [e.doc_id for e in bundle.events[:2]] if bundle else []
+        refs = _valid_metric_refs(snap, ["Q-GEN-VOL20", "Q-GEN-Z60", "Q-TECH-MA20-DEV", "Q-STK-EARN-DAYS"]) + event_ids[:1]
+        return SpecialistReport(
+            department_role=self.display_name,
+            focus_mode=self.resolve_focus_mode(state),
+            summary=f"[{self.resolve_focus_mode(state)}] 针对异动/事件窗口评估 {snap.symbol} 的突发催化、情绪 Price-in 程度与二阶叙事风险。",
+            key_risks=["异动或关键事件窗口下市场预期高度敏感，谨防“买预期卖事实”或群体恐慌踩踏。"],
+            buffers=["可按需借助 TrendRadar 快讯精读与 MiroFish 多智能体沙盘推演验证二阶传导路径。"],
+            key_assumptions=["离线兜底模式未实时检索全网快讯，需以实盘突发公告为准。"],
+            evidence_refs=refs or ["Q-GEN-VOL20"],
+        )
+
+
+# Backward-compatible Python symbol aliases for external imports
+PmEtfSpecialistSeat = PmRegimeSpecialistSeat
+StockSpecialistSeat = StockFundamentalsSpecialistSeat
+EtfSpecialistSeat = EtfStructureSpecialistSeat
+MacroSpecialistSeat = MacroGeopoliticsSpecialistSeat
+OptionsTailSpecialist = MicrostructureTimingSpecialistSeat
 
 
 def _active_rule_ids(rules: Optional[RuleEvaluationResult], state: Optional[Dict[str, Any]]) -> List[str]:
@@ -387,11 +504,12 @@ def _active_rule_ids(rules: Optional[RuleEvaluationResult], state: Optional[Dict
 
 
 SEAT_ROLE_DESCRIPTIONS: Dict[str, str] = {
-    "macro_specialist": "宏观利率、美元、通胀预期、美股大盘联动与跨资产避险传导",
-    "stock_specialist": "美股个股财报事件、估值与负债、波动率、流动性及大盘相关性",
-    "etf_specialist": "美股ETF成分集中度(CR10)、折溢价、流动性与跟踪结构风险",
-    "pm_etf_specialist": "黄金/白银等贵金属ETF专项：实际利率与去美元化驱动拆解、金银比均值回归、脉冲过热监测与实物/期货/杠杆结构排雷",
-    "options_tail_specialist": "高波动标的尾部肥尾风险、极端回撤、跳空缺口与期权对冲视角",
+    "stock_fundamentals_specialist": "美股基本面、财报跳空、资本开支、估值安全边际与治理合规排雷（不含短线盘口）",
+    "etf_structure_specialist": "美股ETF成分集中度(CR10)、场内折溢价、费率/杠杆损耗与既有持仓重叠度",
+    "pm_regime_specialist": "贵金属双维宏观 Regime、三条件避险有效性检验、真盎司金银比、矿业相对强弱与人民币汇率效应",
+    "microstructure_timing_specialist": "全标的常驻市场微结构与择时执行官：均线乖离 + 8524 暗盘 DIX + 做市商 GEX 墙 + VIX 倒挂与入场止损锚点",
+    "macro_geopolitics_specialist": "全标的常驻宏观流动性与全球地缘官：美元流动性、一级宏观日历、8524 共振与 WorldMonitor 地缘航运能源冲击",
+    "sentiment_catalyst_specialist": "按需唤醒舆情催化与群体推演官：TrendRadar 全网快讯精读、Price-in 评估与 MiroFish 群体沙盘推演",
 }
 
 
@@ -408,27 +526,26 @@ async def run_dispatch_triage(
     """Use a fast LLM dispatcher (after Dept 1) to pick required system seats + optional ad-hoc specialists."""
     all_seats = reg.list_seats(department="specialists")
     if enabled_seats is not None:
-        enabled_set = set(enabled_seats)
+        enabled_set = set(normalize_seat_ids(enabled_seats))
         available_seats = [s for s in all_seats if s.seat_id in enabled_set]
     else:
         available_seats = [s for s in all_seats if s.default_enabled]
 
-    # v5.1 Role-Scoped Anomaly Auto-Awakening: if 8524 reports negative GEX or VIX backwardation,
-    # surface options_tail_specialist automatically so the right expert handles dealer gamma / vol stress!
+    # v7.0 Anomaly Auto-Awakening: ensure microstructure_timing_specialist is surfaced on negative GEX / VIX backwardation
     gex_cal = snapshot.get_value("Q-GEX-CAL")
     vix_bwd = snapshot.get_value("Q-VIX-BACKWARDATION")
     res_score = snapshot.get_value("Q-RES-SCORE")
     gex_vix_anomaly = (gex_cal is not None and gex_cal < 0) or (vix_bwd is not None and vix_bwd >= 1.0)
     if gex_vix_anomaly:
-        opt_seat = reg.get("options_tail_specialist")
-        if opt_seat is not None and all(s.seat_id != "options_tail_specialist" for s in available_seats):
-            available_seats.append(opt_seat)
+        micro_seat = reg.get("microstructure_timing_specialist")
+        if micro_seat is not None and all(s.seat_id != "microstructure_timing_specialist" for s in available_seats):
+            available_seats.append(micro_seat)
 
     deterministic_seats = reg.select_seats(run_state, enabled_seats=enabled_seats, department="specialists")
     if gex_vix_anomaly:
-        opt_seat = reg.get("options_tail_specialist")
-        if opt_seat is not None and all(s.seat_id != "options_tail_specialist" for s in deterministic_seats):
-            deterministic_seats.append(opt_seat)
+        micro_seat = reg.get("microstructure_timing_specialist")
+        if micro_seat is not None and all(s.seat_id != "microstructure_timing_specialist" for s in deterministic_seats):
+            deterministic_seats.append(micro_seat)
     det_ids = [s.seat_id for s in deterministic_seats]
     max_custom = max(0, min(2, int(max_custom_specialists)))
 
@@ -471,13 +588,13 @@ async def run_dispatch_triage(
 
     anomaly_hint = ""
     if gex_vix_anomaly:
-        anomaly_hint = "\n【8524 微观结构异动提示】当前监测到负 Gamma (GEX<0) 或 VIX 期限倒挂，强烈建议勾选 options_tail_specialist 专职拆解期权墙防线与波动放大风险。"
+        anomaly_hint = "\n【8524 微观结构异动提示】当前监测到负 Gamma (GEX<0) 或 VIX 期限倒挂，强烈建议勾选 microstructure_timing_specialist 专职拆解期权墙防线与波动放大风险。"
     elif res_score is not None and res_score >= 3.0:
-        anomaly_hint = "\n【8524 宏观共振提示】当前多源共振总分 >= 3.0，建议勾选 macro_specialist 评估跨资产与流动性传导。"
+        anomaly_hint = "\n【8524 宏观共振提示】当前多源共振总分 >= 3.0，建议勾选 macro_geopolitics_specialist 评估跨资产与流动性传导。"
 
     sys_prompt = (
         "你是 1 人 AI 风控公司的【第 1→2 部门总调度官】。"
-        "请根据第 1 部门量化快照、规则初筛与标的画像，从 available_seats 中精准挑选本次最必要的 1~3 位系统专家（无关品类坚决不选，例如纯科技股不要选贵金属专家）。"
+        "请根据第 1 部门量化快照、规则初筛与标的画像，从 available_seats 中精准挑选本次最必要的 2~4 位系统专家（常规 3 席：1 垂直资产岗 + microstructure_timing_specialist + macro_geopolitics_specialist；异动/波段/事件窗口可增选 sentiment_catalyst_specialist；无关品类坚决不选）。"
         f"{custom_instruction}"
         "严禁编造不存在的 seat_id。"
         f"{anomaly_hint}{lesson_hint}"
@@ -527,13 +644,14 @@ async def run_dispatch_triage(
 
     seat_by_id = {s.seat_id: s for s in available_seats}
     chosen_ids: List[str] = []
-    for sid in plan.selected_seats:
+    for raw_sid in plan.selected_seats:
+        sid = resolve_canonical_seat_id(raw_sid)
         if sid in seat_by_id and sid not in chosen_ids:
             chosen_ids.append(sid)
     if not chosen_ids:
         chosen_ids = det_ids
 
-    chosen_seats = [seat_by_id[sid] for sid in chosen_ids if sid in seat_by_id][:3]
+    chosen_seats = [seat_by_id[sid] for sid in chosen_ids if sid in seat_by_id][:4]
     custom_specs = list(plan.custom_specialists)[:max_custom] if max_custom > 0 else []
 
     logger.info(
@@ -646,7 +764,11 @@ async def run_specialist_briefs_with_context(
         preset_dispatch_plan.get("selected_seats") or preset_dispatch_plan.get("custom_specialists")
     ):
         all_seats = {s.seat_id: s for s in reg.list_seats(department="specialists")}
-        seats = [all_seats[sid] for sid in preset_dispatch_plan.get("selected_seats", []) if sid in all_seats]
+        seats = [
+            all_seats[sid]
+            for sid in normalize_seat_ids(preset_dispatch_plan.get("selected_seats", []))
+            if sid in all_seats
+        ]
         custom_specs = [
             CustomSpecialistSpec(**c) if isinstance(c, dict) else c
             for c in (preset_dispatch_plan.get("custom_specialists") or [])

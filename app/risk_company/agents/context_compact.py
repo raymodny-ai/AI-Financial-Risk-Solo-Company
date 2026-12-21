@@ -47,29 +47,43 @@ _ALL_8524_METRICS = frozenset(
     }
 )
 
-# Role-scoped ownership: each specialist only receives the 8524 microstructure metrics it is trained to analyze.
+# v7.0 Role-scoped ownership: microstructure_timing_specialist owns ALL 8524 market microstructure
+# (GEX + VIX + Darkpool DIX); vertical fundamentals/ETF seats stay 100% free of microstructure noise.
 SEAT_8524_METRIC_ALLOWLIST: Dict[str, frozenset[str]] = {
-    "options_tail_specialist": frozenset(
-        {"Q-GEX-CAL", "Q-GEX-PUT-WALL", "Q-GEX-CALL-WALL", "Q-GEX-FLIP-LOW", "Q-VIX-SPOT", "Q-VIX-BACKWARDATION"}
+    "microstructure_timing_specialist": frozenset(
+        {
+            "Q-GEX-CAL",
+            "Q-GEX-PUT-WALL",
+            "Q-GEX-CALL-WALL",
+            "Q-GEX-FLIP-LOW",
+            "Q-VIX-SPOT",
+            "Q-VIX-BACKWARDATION",
+            "Q-DARKPOOL-DIX",
+        }
     ),
-    "stock_specialist": frozenset({"Q-DARKPOOL-DIX"}),
-    "etf_specialist": frozenset({"Q-DARKPOOL-DIX", "Q-RES-SCORE"}),
-    "macro_specialist": frozenset({"Q-RES-SCORE", "Q-RES-PCT", "Q-VIX-SPOT", "Q-VIX-BACKWARDATION"}),
-    "pm_etf_specialist": frozenset({"Q-RES-SCORE", "Q-RES-PCT"}),
+    "macro_geopolitics_specialist": frozenset({"Q-RES-SCORE", "Q-RES-PCT", "Q-VIX-SPOT", "Q-VIX-BACKWARDATION"}),
+    "pm_regime_specialist": frozenset({"Q-RES-SCORE", "Q-RES-PCT"}),
+    "stock_fundamentals_specialist": frozenset(),
+    "etf_structure_specialist": frozenset(),
+    "sentiment_catalyst_specialist": frozenset(),
 }
 
 SEAT_8524_DIM_ALLOWLIST: Dict[str, tuple[str, ...]] = {
-    "options_tail_specialist": ("gex", "vix"),
-    "stock_specialist": ("darkpool",),
-    "etf_specialist": ("darkpool",),
-    "macro_specialist": ("vix", "crypto", "cross_asset"),
-    "pm_etf_specialist": ("cross_asset",),
+    "microstructure_timing_specialist": ("gex", "vix", "darkpool"),
+    "macro_geopolitics_specialist": ("vix", "crypto", "cross_asset"),
+    "pm_regime_specialist": ("cross_asset",),
+    "stock_fundamentals_specialist": (),
+    "etf_structure_specialist": (),
+    "sentiment_catalyst_specialist": (),
 }
 
 
 def filter_metrics_for_seat(snapshot: QuantSnapshot, seat_id: Optional[str]) -> Dict[str, Dict[str, Any]]:
     """Return seat-scoped metrics dict: keeps core quant metrics + only the 8524 metrics owned by seat_id."""
-    allowed_8524 = SEAT_8524_METRIC_ALLOWLIST.get(seat_id or "", frozenset())
+    from app.risk_company.agents.registry import resolve_canonical_seat_id
+
+    canon_id = resolve_canonical_seat_id(seat_id)
+    allowed_8524 = SEAT_8524_METRIC_ALLOWLIST.get(canon_id, frozenset())
     out: Dict[str, Dict[str, Any]] = {}
     for mid, m in snapshot.metrics.items():
         if mid in _ALL_8524_METRICS and mid not in allowed_8524:
@@ -80,7 +94,10 @@ def filter_metrics_for_seat(snapshot: QuantSnapshot, seat_id: Optional[str]) -> 
 
 def build_8524_slice_for_seat(seat_id: Optional[str]) -> Optional[Dict[str, Any]]:
     """Extract only the 8524 dimension details owned by seat_id (zero noise for unrelated seats)."""
-    dims_wanted = SEAT_8524_DIM_ALLOWLIST.get(seat_id or "")
+    from app.risk_company.agents.registry import resolve_canonical_seat_id
+
+    canon_id = resolve_canonical_seat_id(seat_id)
+    dims_wanted = SEAT_8524_DIM_ALLOWLIST.get(canon_id)
     if not dims_wanted:
         return None
     try:
@@ -96,7 +113,7 @@ def build_8524_slice_for_seat(seat_id: Optional[str]) -> Optional[Dict[str, Any]
         if not scoped:
             return None
         out: Dict[str, Any] = {"dimensions": scoped}
-        if seat_id in ("macro_specialist", "pm_etf_specialist", "etf_specialist"):
+        if canon_id in ("macro_geopolitics_specialist", "pm_regime_specialist"):
             out["resonance"] = mr.get("resonance") or {}
         return out
     except Exception:

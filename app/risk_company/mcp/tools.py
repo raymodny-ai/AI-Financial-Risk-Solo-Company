@@ -1,4 +1,4 @@
-"""12 deterministic MCP tools exposing the Solo AI Risk Desk kernel to Qoder CN & MCP clients."""
+"""16 deterministic MCP tools exposing the Solo AI Risk Desk v7.0 kernel to Qoder CN & MCP clients."""
 from __future__ import annotations
 
 import asyncio
@@ -11,10 +11,17 @@ import uuid
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.risk_company.agents.registry import (
+    LEGACY_SEAT_ALIASES,
+    SEAT_REGISTRY,
+    load_extensions_config,
+)
 from app.risk_company.agents.risk_compliance import verify_provenance
 from app.risk_company.agents.schemas import ClaimRef
 from app.risk_company.agents.secretary import build_executive_briefing
+from app.risk_company.data_providers.adapters.mirofish import MIROFISH_ADAPTER
 from app.risk_company.data_providers.adapters.multi_resonance import MULTI_RESONANCE_ADAPTER
+from app.risk_company.data_providers.adapters.worldmonitor import WORLDMONITOR_ADAPTER
 from app.risk_company.data_providers.provider import UserFeedDataProvider
 from app.risk_company.data_providers.schemas import AssetClass, HorizonTag, validate_safe_symbol
 from app.risk_company.export_markdown import export_risk_card_markdown
@@ -87,11 +94,11 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "properties": {
                 "scope": {
                     "type": "string",
-                    "enum": ["options_gex", "darkpool", "macro", "pm_haven", "all"],
+                    "enum": ["microstructure", "options_gex", "darkpool", "macro", "pm_haven", "all"],
                     "default": "all",
-                    "description": "按角色范围过滤切片：options_gex(期权墙+VIX)/darkpool(暗盘DIX)/macro(宏观+Crypto+共振)/pm_haven(跨资产+避险)/all",
+                    "description": "按角色范围过滤切片：microstructure(微结构择时官专用:GEX+VIX+暗盘DIX)/options_gex(期权墙+VIX)/darkpool(暗盘DIX)/macro(宏观+Crypto+共振)/pm_haven(跨资产+避险)/all",
                 },
-                "symbol": {"type": "string", "description": "可选标的代码（如 SPY/QQQ/GLD），当 scope 为 options_gex 或 all 时附带该标的 GEX 墙"},
+                "symbol": {"type": "string", "description": "可选标的代码（如 SPY/QQQ/GLD），当 scope 为 microstructure / options_gex / all 时附带该标的 GEX 墙"},
                 "force": {"type": "boolean", "default": False},
             },
             "required": ["scope"],
@@ -210,6 +217,57 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "markdown_body": {"type": "string"},
             },
             "required": ["title", "markdown_body"],
+        },
+    },
+    {
+        "name": "risk_list_roster",
+        "description": "查询 v7.0 公司第 2 部门 6 大专家编制（3 垂直资产岗 + 3 横向职能岗）、当前启用状态、职责说明及旧 seat_id 兼容映射。",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "risk_get_worldmonitor_brief",
+        "description": "（仅限宏观地缘官与贵金属官调用）获取本地 WorldMonitor (:3010) 咽喉航运、战区态势、大宗期货与实时告警聚合摘要（带 5 分钟缓存与离线降级）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "focus": {
+                    "type": "string",
+                    "enum": ["geopolitics", "commodities", "macro", "all"],
+                    "default": "all",
+                    "description": "情报切片焦点：geopolitics(航运/战区/告警) / commodities(大宗期货+航运) / macro(全球简报+航运+告警) / all",
+                },
+                "force": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "risk_mirofish_submit_sim",
+        "description": "（仅限舆情催化与群体推演官在重大黑天鹅/政策/地缘事件且经创始人确认后调用）非阻塞提交 MiroFish (:5001) 多智能体沙盘推演；离线时自动降级落盘标准种子包(Tier 1)。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "symbol": {"type": "string", "description": "目标标的代码（如 GLD、NVDA、SPY）"},
+                "event_title": {"type": "string", "description": "重大事件标题"},
+                "seed_markdown": {"type": "string", "description": "结构化推演种子材料（事件事实、各方利益方、多空假设、量化阈值）"},
+                "simulation_requirement": {"type": "string", "default": "", "description": "可选推演目标描述"},
+                "horizon_days": {"type": "integer", "default": 14, "minimum": 1, "maximum": 90},
+                "auto_build_graph": {"type": "boolean", "default": True, "description": "生成本体后是否自动异步触发知识图谱构建"},
+            },
+            "required": ["symbol", "event_title", "seed_markdown"],
+        },
+    },
+    {
+        "name": "risk_mirofish_poll_report",
+        "description": "非阻塞查询 MiroFish 异步建图任务、沙盘推演进度、生成报告，或向 Report Agent 发起定向情景问答。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string", "description": "图谱构建 task_id"},
+                "project_id": {"type": "string", "description": "MiroFish project_id"},
+                "simulation_id": {"type": "string", "description": "沙盘 simulation_id"},
+                "report_id": {"type": "string", "description": "报告 report_id"},
+                "question": {"type": "string", "description": "当提供 simulation_id 时，可向 Report Agent 追问具体二阶推演情景"},
+            },
         },
     },
 ]
@@ -425,6 +483,7 @@ def _tool_compute_quant(args: Dict[str, Any], db: Session, runner: Any) -> Dict[
 
 
 _SCOPE_TO_DIMS = {
+    "microstructure": ("gex", "vix", "darkpool"),
     "options_gex": ("gex", "vix"),
     "darkpool": ("darkpool",),
     "macro": ("vix", "crypto", "cross_asset"),
@@ -471,7 +530,7 @@ def _tool_get_8524_slice(args: Dict[str, Any], db: Session, runner: Any) -> Dict
     if scope in ("macro", "pm_haven", "all"):
         out["resonance"] = mr.get("resonance") or {}
 
-    if symbol and scope in ("options_gex", "all"):
+    if symbol and scope in ("microstructure", "options_gex", "all"):
         sym_gex = MULTI_RESONANCE_ADAPTER.fetch_symbol_gex(symbol, force=force)
         if sym_gex.get("ok"):
             out["symbol_gex"] = sym_gex.get("data")
@@ -782,6 +841,59 @@ def _tool_push_notification(args: Dict[str, Any], db: Session, runner: Any) -> D
     return {"dispatched": bool(res), "channels": res or {}}
 
 
+def _tool_list_roster(args: Dict[str, Any], db: Session, runner: Any) -> Dict[str, Any]:
+    from app.risk_company.agents.specialists import SEAT_ROLE_DESCRIPTIONS
+
+    ext = load_extensions_config(db)
+    enabled = set(ext.get("enabled_seats") or [])
+    seats = []
+    for s in SEAT_REGISTRY.list_seats(department="specialists"):
+        seats.append(
+            {
+                "seat_id": s.seat_id,
+                "display_name": s.display_name,
+                "enabled": s.seat_id in enabled,
+                "default_enabled": bool(s.default_enabled),
+                "allowed_tools": list(s.allowed_tools),
+                "specialty": SEAT_ROLE_DESCRIPTIONS.get(s.seat_id, s.display_name),
+            }
+        )
+    return {
+        "version": "v7.0",
+        "seat_count": len(seats),
+        "seats": seats,
+        "legacy_aliases": dict(LEGACY_SEAT_ALIASES),
+    }
+
+
+def _tool_get_worldmonitor_brief(args: Dict[str, Any], db: Session, runner: Any) -> Dict[str, Any]:
+    focus = str(args.get("focus") or "all").strip().lower()
+    force = bool(args.get("force", False))
+    return WORLDMONITOR_ADAPTER.fetch_brief(focus=focus, force=force)
+
+
+def _tool_mirofish_submit_sim(args: Dict[str, Any], db: Session, runner: Any) -> Dict[str, Any]:
+    return MIROFISH_ADAPTER.submit_simulation(
+        symbol=str(args.get("symbol") or ""),
+        event_title=str(args.get("event_title") or ""),
+        seed_markdown=str(args.get("seed_markdown") or ""),
+        feeds_dir=_get_feeds_dir(runner),
+        simulation_requirement=str(args.get("simulation_requirement") or ""),
+        horizon_days=int(args.get("horizon_days") or 14),
+        auto_build_graph=bool(args.get("auto_build_graph", True)),
+    )
+
+
+def _tool_mirofish_poll_report(args: Dict[str, Any], db: Session, runner: Any) -> Dict[str, Any]:
+    return MIROFISH_ADAPTER.poll_or_chat(
+        task_id=args.get("task_id"),
+        project_id=args.get("project_id"),
+        simulation_id=args.get("simulation_id"),
+        report_id=args.get("report_id"),
+        question=args.get("question"),
+    )
+
+
 _HANDLERS = {
     "risk_get_briefing": _tool_get_briefing,
     "risk_manage_watchlist": _tool_manage_watchlist,
@@ -795,11 +907,15 @@ _HANDLERS = {
     "risk_save_card": _tool_save_card,
     "risk_submit_decision": _tool_submit_decision,
     "risk_push_notification": _tool_push_notification,
+    "risk_list_roster": _tool_list_roster,
+    "risk_get_worldmonitor_brief": _tool_get_worldmonitor_brief,
+    "risk_mirofish_submit_sim": _tool_mirofish_submit_sim,
+    "risk_mirofish_poll_report": _tool_mirofish_poll_report,
 }
 
 
 def dispatch_tool_call(name: str, arguments: Dict[str, Any], db: Session, runner: Any = None) -> Dict[str, Any]:
-    """Execute one of the 12 deterministic MCP tools and return a JSON-serializable dict."""
+    """Execute one of the 16 deterministic MCP tools and return a JSON-serializable dict."""
     handler = _HANDLERS.get(name)
     if handler is None:
         raise KeyError(f"Unknown MCP tool: {name}")

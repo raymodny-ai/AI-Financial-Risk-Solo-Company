@@ -26,12 +26,23 @@ class Settings(BaseSettings):
     market_fetch_range: str = "2y"
     market_fetch_cooldown_seconds: int = 900
 
-    # External Data Source Adapters (Multi-Resonance 8524 + FRED Public Macro)
+    # External Data Source Adapters (Multi-Resonance 8524 + FRED Public Macro + WorldMonitor + MiroFish)
     enable_multi_resonance_adapter: bool = False
     multi_resonance_base_url: str = "http://192.168.1.190:8524"
     multi_resonance_timeout_seconds: float = 4.0
     multi_resonance_cache_ttl_seconds: int = 60
     enable_fred_macro_adapter: bool = True
+    fred_extra_series: str = ""
+
+    enable_worldmonitor_adapter: bool = False
+    worldmonitor_base_url: str = "http://127.0.0.1:3010"
+    worldmonitor_api_key: str = ""
+    worldmonitor_timeout_seconds: float = 4.0
+    worldmonitor_cache_ttl_seconds: int = 300
+
+    enable_mirofish_adapter: bool = False
+    mirofish_base_url: str = "http://127.0.0.1:5001"
+    mirofish_timeout_seconds: float = 15.0
 
     # v6.0 Dual-Mode MCP Server & Markdown/Obsidian Risk Card Archive
     mcp_allow_lan_no_auth: bool = False

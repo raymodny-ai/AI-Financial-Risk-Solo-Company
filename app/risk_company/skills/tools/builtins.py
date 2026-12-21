@@ -148,7 +148,15 @@ class PmRegimeDiagnosticsTool(ReadOnlyTool):
             return float(v) if v is not None else None
 
         tips_corr = _val("Q-PM-TIPS-CORR60")
+        tips_delta = _val("Q-PM-TIPS-DELTA60")
+        tips_level = _val("Q-PM-TIPS-LEVEL")
         dxy_corr = _val("Q-PM-DXY-CORR60")
+        uup_corr = _val("Q-PM-UUP-CORR60")
+        vix_corr = _val("Q-PM-VIX-CORR60")
+        oil_corr = _val("Q-PM-OIL-CORR60")
+        hy_oas = _val("Q-PM-HY-OAS")
+        cny_delta = _val("Q-PM-CNY-DELTA60")
+        spy_corr = _val("Q-GEN-SPY-CORR60")
         gsr = _val("Q-PM-GSR")
         gsr_z60 = _val("Q-PM-GSR-Z60")
         vol_spike = _val("Q-PM-VOL-SPIKE")
@@ -156,21 +164,54 @@ class PmRegimeDiagnosticsTool(ReadOnlyTool):
         ma20_dev = _val("Q-TECH-MA20-DEV")
         haven_brk = _val("Q-PM-HAVEN-BREAKDOWN")
 
-        if (ma20_dev is not None and ma20_dev >= 8.0) or (vol_spike is not None and vol_spike >= 1.8):
-            regime = "PULSE_OVERHEAT_REVERSION"
-            regime_cn = "脉冲过热/警惕均值回归"
-        elif vol_ratio is not None and vol_ratio >= 1.4:
-            regime = "SILVER_INDUSTRIAL_HIGH_VOL"
-            regime_cn = "白银工业属性高波放大"
-        elif tips_corr is not None and tips_corr <= -0.45:
-            regime = "REAL_RATE_DRIVEN"
-            regime_cn = "实际利率主导"
-        elif (tips_corr is not None and tips_corr > -0.2) and (dxy_corr is None or dxy_corr > -0.2):
-            regime = "SAFE_HAVEN_DE_DOLLAR"
-            regime_cn = "央行购金/去美元化避险脱钩驱动"
+        # Dimension A: Primary Macro Regime (never masked by silver/miner high volatility!)
+        if (vix_corr is not None and vix_corr <= -0.15) and (
+            haven_brk == 1.0 or (spy_corr is not None and spy_corr >= 0.30)
+        ):
+            macro_regime = "MARGIN_CALL_LIQUIDITY_SQUEEZE"
+            macro_regime_cn = "紧缩强平/避险失效态（VIX负相关+股金同跌）"
+        elif (tips_level is not None and tips_level >= 2.0) and (
+            (tips_corr is not None and tips_corr <= -0.25) or (tips_delta is not None and tips_delta > 0.15)
+        ):
+            macro_regime = "REAL_RATE_REANCHOR_HEADWIND"
+            macro_regime_cn = "高实际利率重锚压制（TIPS≥2.0%机会成本主导）"
+        elif tips_corr is not None and tips_corr <= -0.35:
+            macro_regime = "REAL_RATE_DRIVEN"
+            macro_regime_cn = "传统实际利率主导"
+        elif (tips_corr is not None and tips_corr > -0.20) and (dxy_corr is None or dxy_corr > -0.20):
+            macro_regime = "SAFE_HAVEN_DE_DOLLAR"
+            macro_regime_cn = "央行购金/去美元化避险脱钩驱动"
         else:
-            regime = "BALANCED_PM"
-            regime_cn = "多因子均衡态"
+            macro_regime = "BALANCED_PM"
+            macro_regime_cn = "多因子均衡态"
+
+        # Dimension B: Parallel Tactical & Structural Overlay Tags (multi-label, no short-circuiting)
+        overlay_tags: List[str] = []
+        if (ma20_dev is not None and ma20_dev >= 8.0) or (vol_spike is not None and vol_spike >= 1.8):
+            overlay_tags.append("PULSE_OVERHEAT_REVERSION")
+        if vol_ratio is not None and vol_ratio >= 1.4:
+            overlay_tags.append("SILVER_INDUSTRIAL_HIGH_VOL")
+        if (vix_corr is not None and vix_corr <= -0.15) or haven_brk == 1.0:
+            overlay_tags.append("HAVEN_BREAKDOWN_VIX_INV")
+        if oil_corr is not None and oil_corr <= -0.12:
+            overlay_tags.append("OIL_INFLATION_PARADOX")
+        if cny_delta is not None:
+            if cny_delta <= -1.5:
+                overlay_tags.append("CNY_FX_HEADWIND")
+            elif cny_delta >= 1.5:
+                overlay_tags.append("CNY_FX_CUSHION")
+
+        # Dimension C: Two Inflection-Point Signals (from 2021-2026 Gold Study)
+        tips_inflection = (
+            f"TIPS={tips_level:.2f}%({'高压重锚≥2.5%' if tips_level >= 2.5 else ('警戒2.0~2.5%' if tips_level >= 2.0 else '温和<2.0%')})"
+            if tips_level is not None
+            else "TIPS水位=待同步"
+        )
+        vix_inflection = (
+            f"VIX相关={vix_corr:+.2f}({'避险回归(正)' if vix_corr > 0 else '尚未转正(强平警惕)'})"
+            if vix_corr is not None
+            else "VIX相关=待同步"
+        )
 
         out_metrics: Dict[str, float] = {}
         for k, v in (
@@ -179,18 +220,26 @@ class PmRegimeDiagnosticsTool(ReadOnlyTool):
             ("vol_spike", vol_spike),
             ("ma20_dev", ma20_dev),
             ("tips_corr", tips_corr),
+            ("tips_level", tips_level),
             ("dxy_corr", dxy_corr),
+            ("uup_corr", uup_corr),
+            ("vix_corr", vix_corr),
+            ("oil_corr", oil_corr),
+            ("hy_oas", hy_oas),
+            ("cny_delta60", cny_delta),
         ):
             if v is not None:
                 out_metrics[k] = round(v, 4)
 
         struct_note = f"底层结构={struct}" if args.include_structure_check else ""
-        haven_note = "；⚠️对SPY相关性>0.4存在避险失效迹象" if haven_brk == 1.0 else ""
+        overlay_str = ",".join(overlay_tags) if overlay_tags else "NONE"
+        haven_note = "；⚠️避险失效信号：勿单押黄金对冲股市尾险，可考察BIL/SHY/UUP" if "HAVEN_BREAKDOWN_VIX_INV" in overlay_tags else ""
         return ToolEvidence(
             doc_id=f"tool:pm_regime_diagnostics:{sym}",
             tool_name=self.name,
             summary=(
-                f"{sym} 贵金属驱动诊断：{regime_cn} ({regime})；"
+                f"{sym} 贵金属双维诊断：主驱动={macro_regime_cn} ({macro_regime}) | "
+                f"叠加标签=[{overlay_str}] | 回归拐点=({tips_inflection}；{vix_inflection})；"
                 f"金银比={gsr if gsr is not None else '--'} (Z60={gsr_z60 if gsr_z60 is not None else '--'})，"
                 f"5D/60D波动突增={vol_spike if vol_spike is not None else '--'}x，{struct_note}{haven_note}。"
             ),

@@ -70,27 +70,29 @@ def test_role_scoped_metrics_slicing_isolates_noise_per_specialist(tmp_path, mon
         )
         snap = compute_quant_snapshot(bundle, provider, HorizonTag.ALLOCATION, as_of_date=date(2026, 2, 20))
 
-    # 1. options_tail_specialist gets GEX + VIX, NOT darkpool DIX
-    opt_m = filter_metrics_for_seat(snap, "options_tail_specialist")
+    # 1. microstructure_timing_specialist (and legacy alias options_tail_specialist) owns ALL 8524 microstructure: GEX + VIX + Darkpool DIX
+    opt_m = filter_metrics_for_seat(snap, "microstructure_timing_specialist")
     assert "Q-GEX-CAL" in opt_m
     assert "Q-GEX-PUT-WALL" in opt_m
     assert "Q-VIX-SPOT" in opt_m
-    assert "Q-DARKPOOL-DIX" not in opt_m
+    assert "Q-DARKPOOL-DIX" in opt_m
+    assert filter_metrics_for_seat(snap, "options_tail_specialist") == opt_m
 
-    # 2. stock_specialist gets Darkpool DIX, NOT SPX GEX walls or VIX backwardation noise
-    stk_m = filter_metrics_for_seat(snap, "stock_specialist")
-    assert "Q-DARKPOOL-DIX" in stk_m
+    # 2. stock_fundamentals_specialist (and legacy alias stock_specialist) stays 100% free of 8524 microstructure noise
+    stk_m = filter_metrics_for_seat(snap, "stock_fundamentals_specialist")
+    assert "Q-DARKPOOL-DIX" not in stk_m
     assert "Q-GEX-PUT-WALL" not in stk_m
     assert "Q-VIX-BACKWARDATION" not in stk_m
+    assert filter_metrics_for_seat(snap, "stock_specialist") == stk_m
 
-    # 3. pm_etf_specialist gets Q-RES-SCORE (cross-asset haven verify), NOT darkpool DIX or SPX GEX walls
-    pm_m = filter_metrics_for_seat(snap, "pm_etf_specialist")
+    # 3. pm_regime_specialist gets Q-RES-SCORE (cross-asset haven verify), NOT darkpool DIX or SPX GEX walls
+    pm_m = filter_metrics_for_seat(snap, "pm_regime_specialist")
     assert "Q-RES-SCORE" in pm_m
     assert "Q-DARKPOOL-DIX" not in pm_m
     assert "Q-GEX-PUT-WALL" not in pm_m
 
-    # 4. macro_specialist gets resonance score + VIX, NOT SPX put wall level or darkpool DIX
-    mac_m = filter_metrics_for_seat(snap, "macro_specialist")
+    # 4. macro_geopolitics_specialist gets resonance score + VIX, NOT SPX put wall level or darkpool DIX
+    mac_m = filter_metrics_for_seat(snap, "macro_geopolitics_specialist")
     assert "Q-RES-SCORE" in mac_m
     assert "Q-VIX-SPOT" in mac_m
     assert "Q-DARKPOOL-DIX" not in mac_m
@@ -141,8 +143,8 @@ async def test_dispatcher_auto_awakens_options_tail_on_gex_vix_anomaly(tmp_path,
         max_custom_specialists=0,
     )
     seat_ids = [s.seat_id for s in seats]
-    assert "options_tail_specialist" in seat_ids
-    assert "options_tail_specialist" in plan["selected_seats"]
+    assert "microstructure_timing_specialist" in seat_ids
+    assert "microstructure_timing_specialist" in plan["selected_seats"]
 
 
 def test_gex_vix_microstructure_playbook_loaded_and_matched():

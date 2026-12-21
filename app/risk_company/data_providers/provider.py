@@ -351,7 +351,35 @@ class UserFeedDataProvider:
             events = [e for e in events if e.date <= as_of_date]
         macro_events = self._load_events_file(self._safe_feed_path("events", "macro.json"))
 
-        ref_names = ["SPY", "GLD", "SLV", "XAUUSD", "XAGUSD", "DFII10", "DTWEXBGS", "VIX"]
+        ref_names = [
+            "SPY",
+            "GLD",
+            "SLV",
+            "GDX",
+            "UUP",
+            "USO",
+            "XAUUSD",
+            "XAGUSD",
+            "DFII10",
+            "DTWEXBGS",
+            "VIX",
+            "VIXCLS",
+            "T10YIE",
+            "DGS10",
+            "DGS2",
+            "T10Y2Y",
+            "DCOILWTICO",
+            "DEXCHUS",
+            "BAMLH0A0HYM2",
+        ]
+        extra_fred = str(getattr(settings, "fred_extra_series", "") or "")
+        for sid in extra_fred.split(","):
+            s_clean = sid.strip().upper()
+            if s_clean:
+                try:
+                    ref_names.append(validate_safe_symbol(s_clean))
+                except ValueError:
+                    pass
         if metadata.benchmark_symbol:
             ref_names.append(validate_safe_symbol(metadata.benchmark_symbol))
         if metadata.spot_reference_symbol:

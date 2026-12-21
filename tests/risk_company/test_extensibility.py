@@ -24,19 +24,24 @@ async def test_seat_registry_registers_core_and_disabled_options_seat(tmp_path):
     rules = evaluate_rules(snap, bundle, HorizonTag.SWING)
 
     seats = {s.seat_id: s for s in SEAT_REGISTRY.list_seats()}
-    for core_id in ("pm_etf_specialist", "stock_specialist", "etf_specialist", "macro_specialist"):
+    for core_id in (
+        "pm_regime_specialist",
+        "stock_fundamentals_specialist",
+        "etf_structure_specialist",
+        "microstructure_timing_specialist",
+        "macro_geopolitics_specialist",
+        "sentiment_catalyst_specialist",
+    ):
         assert core_id in seats
         assert seats[core_id].default_enabled is True
-    assert "options_tail_specialist" in seats
-    assert seats["options_tail_specialist"].default_enabled is False
 
-    # Default run respects default_enabled -> options_tail_specialist stays off
+    # Default run on SWING activates vertical + microstructure + macro + conditional sentiment seat
     briefs_default, _ = await run_specialist_briefs(
         snap, bundle, HorizonTag.SWING, LLMRouter(provider="none"), rules=rules
     )
-    assert all(b.department_role != "期权尾部风险专职Agent" for b in briefs_default)
+    assert any(b.department_role == "市场微结构与择时执行官" for b in briefs_default)
 
-    # Disabling macro_specialist keeps only stock_specialist cleanly
+    # Legacy alias enabled_seats=["stock_specialist"] cleanly resolves to stock_fundamentals_specialist
     briefs_only_stock, _ = await run_specialist_briefs(
         snap,
         bundle,
@@ -45,9 +50,9 @@ async def test_seat_registry_registers_core_and_disabled_options_seat(tmp_path):
         rules=rules,
         enabled_seats=["stock_specialist"],
     )
-    assert [b.department_role for b in briefs_only_stock] == ["股票专职Agent"]
+    assert [b.department_role for b in briefs_only_stock] == ["美股基本面与财报排雷官"]
 
-    # Enabling options_tail_specialist on SWING horizon activates it cleanly
+    # Legacy alias enabled_seats=["stock_specialist", "options_tail_specialist"] resolves seamlessly
     briefs_with_opt, _ = await run_specialist_briefs(
         snap,
         bundle,
@@ -56,7 +61,7 @@ async def test_seat_registry_registers_core_and_disabled_options_seat(tmp_path):
         rules=rules,
         enabled_seats=["stock_specialist", "options_tail_specialist"],
     )
-    assert [b.department_role for b in briefs_with_opt] == ["股票专职Agent", "期权尾部风险专职Agent"]
+    assert [b.department_role for b in briefs_with_opt] == ["美股基本面与财报排雷官", "市场微结构与择时执行官"]
 
 
 def test_playbook_loader_matches_department_asset_alerts_and_respects_limits():
@@ -340,8 +345,9 @@ def test_extensions_registry_and_config_api_roundtrip(tmp_path, monkeypatch):
         assert reg.status_code == 200
         body = reg.json()
         seat_map = {s["seat_id"]: s for s in body["seats"]}
-        assert seat_map["options_tail_specialist"]["default_enabled"] is False
-        assert "options_tail_specialist" not in body["config"]["enabled_seats"]
+        assert seat_map["microstructure_timing_specialist"]["default_enabled"] is True
+        assert "microstructure_timing_specialist" in body["config"]["enabled_seats"]
+        assert "sentiment_catalyst_specialist" in seat_map
         assert len(body["playbooks"]) >= 3
         assert len(body["tools"]) >= 2
 
@@ -356,7 +362,7 @@ def test_extensions_registry_and_config_api_roundtrip(tmp_path, monkeypatch):
             },
         )
         assert upd.status_code == 200
-        assert "options_tail_specialist" in upd.json()["config"]["enabled_seats"]
+        assert "microstructure_timing_specialist" in upd.json()["config"]["enabled_seats"]
         assert upd.json()["config"]["max_tool_rounds_per_seat"] == 1
 
         rel = client.post("/api/v1/risk/skills/reload", headers={"X-CSRF-Token": csrf})

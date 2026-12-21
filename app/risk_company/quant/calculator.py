@@ -451,16 +451,73 @@ def compute_quant_snapshot(
             metrics["Q-ETF-OVERLAP"] = QuantMetric(metric_id="Q-ETF-OVERLAP", label="与观察池 ETF 最大持仓重叠度", value=overlap_max, unit="%", status=MetricStatus.OK if overlap_max is not None else MetricStatus.UNAVAILABLE_DEGRADED)
             metrics["Q-ETF-EARN-5D-WEIGHT"] = QuantMetric(metric_id="Q-ETF-EARN-5D-WEIGHT", label="近5日财报成分股权重占比", value=_clean_float(meta.constituents_earnings_within_5d_weight * 100.0, 2) if meta.constituents_earnings_within_5d_weight is not None else None, unit="%", status=MetricStatus.OK if meta.constituents_earnings_within_5d_weight is not None else MetricStatus.UNAVAILABLE_DEGRADED)
         else:
-            tips_corr, _, tips_delta = _corr_and_beta(bars, bundle.reference_series.get("DFII10"), window=60, is_diff=True)
-            dxy_corr, _, dxy_delta = _corr_and_beta(bars, bundle.reference_series.get("DTWEXBGS"), window=60, is_diff=False)
-            metrics["Q-PM-TIPS-CORR60"] = QuantMetric(metric_id="Q-PM-TIPS-CORR60", label="与 10Y TIPS 实际利率 60日相关性", value=tips_corr, status=MetricStatus.OK if tips_corr is not None else MetricStatus.UNAVAILABLE_DEGRADED)
+            def _latest_ref_val(df_ref: Optional[pd.DataFrame], digits: int = 3) -> Optional[float]:
+                if df_ref is None or df_ref.empty or "value" not in df_ref.columns:
+                    return None
+                s = pd.to_numeric(df_ref["value"], errors="coerce").dropna()
+                return _clean_float(float(s.iloc[-1]), digits) if not s.empty else None
+
+            def _pct_change_window(df_ref: Optional[pd.DataFrame], window: int = 60, digits: int = 2) -> Optional[float]:
+                if df_ref is None or df_ref.empty or "value" not in df_ref.columns:
+                    return None
+                s = pd.to_numeric(df_ref["value"], errors="coerce").dropna()
+                if len(s) < 5:
+                    return None
+                tail = s.iloc[-min(window, len(s)):]
+                base = float(tail.iloc[0])
+                if base == 0:
+                    return None
+                return _clean_float((float(tail.iloc[-1]) / base - 1.0) * 100.0, digits)
+
+            tips_df = bundle.reference_series.get("DFII10")
+            dxy_df = bundle.reference_series.get("DTWEXBGS")
+            vix_df = bundle.reference_series.get("VIXCLS")
+            if vix_df is None or vix_df.empty:
+                vix_df = bundle.reference_series.get("VIX")
+            oil_df = bundle.reference_series.get("DCOILWTICO")
+            if oil_df is None or oil_df.empty:
+                oil_df = bundle.reference_series.get("USO")
+            uup_df = bundle.reference_series.get("UUP")
+            gdx_df = bundle.reference_series.get("GDX")
+            t10yie_df = bundle.reference_series.get("T10YIE")
+            t10y2y_df = bundle.reference_series.get("T10Y2Y")
+            hy_oas_df = bundle.reference_series.get("BAMLH0A0HYM2")
+            cny_df = bundle.reference_series.get("DEXCHUS")
+
+            # Strict first-difference / return correlation (never raw price levels, per 2021-2026 gold study)
+            tips_corr, _, tips_delta = _corr_and_beta(bars, tips_df, window=60, is_diff=True)
+            dxy_corr, _, dxy_delta = _corr_and_beta(bars, dxy_df, window=60, is_diff=False)
+            vix_corr, _, _ = _corr_and_beta(bars, vix_df, window=60, is_diff=True)
+            oil_corr, _, _ = _corr_and_beta(bars, oil_df, window=60, is_diff=False)
+            uup_corr, _, _ = _corr_and_beta(bars, uup_df, window=60, is_diff=False)
+
+            tips_level = _latest_ref_val(tips_df, 3)
+            breakeven_10y = _latest_ref_val(t10yie_df, 3)
+            yield_spread = _latest_ref_val(t10y2y_df, 3)
+            hy_oas_level = _latest_ref_val(hy_oas_df, 2)
+            _, _, hy_oas_delta = _corr_and_beta(bars, hy_oas_df, window=60, is_diff=True)
+            cny_delta60 = _pct_change_window(cny_df, window=60, digits=2)
+
+            metrics["Q-PM-TIPS-CORR60"] = QuantMetric(metric_id="Q-PM-TIPS-CORR60", label="与 10Y TIPS 实际利率 60日变动相关性", value=tips_corr, status=MetricStatus.OK if tips_corr is not None else MetricStatus.UNAVAILABLE_DEGRADED)
             metrics["Q-PM-TIPS-DELTA60"] = QuantMetric(metric_id="Q-PM-TIPS-DELTA60", label="60日实际利率变化", value=tips_delta, unit="%", status=MetricStatus.OK if tips_delta is not None else MetricStatus.UNAVAILABLE_DEGRADED)
-            metrics["Q-PM-DXY-CORR60"] = QuantMetric(metric_id="Q-PM-DXY-CORR60", label="与美元指数 60日相关性", value=dxy_corr, status=MetricStatus.OK if dxy_corr is not None else MetricStatus.UNAVAILABLE_DEGRADED)
+            metrics["Q-PM-TIPS-LEVEL"] = QuantMetric(metric_id="Q-PM-TIPS-LEVEL", label="10Y TIPS 实际利率绝对水位", value=tips_level, unit="%", status=MetricStatus.OK if tips_level is not None else MetricStatus.UNAVAILABLE_DEGRADED)
+            metrics["Q-PM-DXY-CORR60"] = QuantMetric(metric_id="Q-PM-DXY-CORR60", label="与广义美元指数 60日收益相关性", value=dxy_corr, status=MetricStatus.OK if dxy_corr is not None else MetricStatus.UNAVAILABLE_DEGRADED)
             metrics["Q-PM-DXY-DELTA60"] = QuantMetric(metric_id="Q-PM-DXY-DELTA60", label="60日美元指数变动", value=dxy_delta, status=MetricStatus.OK if dxy_delta is not None else MetricStatus.UNAVAILABLE_DEGRADED)
+            metrics["Q-PM-UUP-CORR60"] = QuantMetric(metric_id="Q-PM-UUP-CORR60", label="与美元 ETF (UUP) 60日收益相关性", value=uup_corr, status=MetricStatus.OK if uup_corr is not None else MetricStatus.UNAVAILABLE_DEGRADED)
+            metrics["Q-PM-VIX-CORR60"] = QuantMetric(metric_id="Q-PM-VIX-CORR60", label="与 VIX 日变动 60日相关性 (负=强平避险失效)", value=vix_corr, status=MetricStatus.OK if vix_corr is not None else MetricStatus.UNAVAILABLE_DEGRADED)
+            metrics["Q-PM-OIL-CORR60"] = QuantMetric(metric_id="Q-PM-OIL-CORR60", label="与原油 60日收益相关性 (负=油涨金跌悖论)", value=oil_corr, status=MetricStatus.OK if oil_corr is not None else MetricStatus.UNAVAILABLE_DEGRADED)
+            metrics["Q-PM-BREAKEVEN-10Y"] = QuantMetric(metric_id="Q-PM-BREAKEVEN-10Y", label="10Y 盈亏平衡通胀预期 (T10YIE)", value=breakeven_10y, unit="%", status=MetricStatus.OK if breakeven_10y is not None else MetricStatus.UNAVAILABLE_DEGRADED)
+            metrics["Q-PM-YIELD-SPREAD"] = QuantMetric(metric_id="Q-PM-YIELD-SPREAD", label="10Y-2Y 美债期限利差 (T10Y2Y)", value=yield_spread, unit="%", status=MetricStatus.OK if yield_spread is not None else MetricStatus.UNAVAILABLE_DEGRADED)
+            metrics["Q-PM-HY-OAS"] = QuantMetric(metric_id="Q-PM-HY-OAS", label="美国高收益信用利差 OAS (BIS金融条件)", value=hy_oas_level, unit="%", status=MetricStatus.OK if hy_oas_level is not None else MetricStatus.UNAVAILABLE_DEGRADED)
+            metrics["Q-PM-HY-OAS-DELTA60"] = QuantMetric(metric_id="Q-PM-HY-OAS-DELTA60", label="高收益信用利差 60日变动", value=hy_oas_delta, unit="%", status=MetricStatus.OK if hy_oas_delta is not None else MetricStatus.UNAVAILABLE_DEGRADED)
+            metrics["Q-PM-CNY-DELTA60"] = QuantMetric(metric_id="Q-PM-CNY-DELTA60", label="USD/CNY 60日变动 (正=贬值缓冲/负=升值拖累)", value=cny_delta60, unit="%", status=MetricStatus.OK if cny_delta60 is not None else MetricStatus.UNAVAILABLE_DEGRADED)
             metrics["Q-PM-HAVEN-BREAKDOWN"] = QuantMetric(metric_id="Q-PM-HAVEN-BREAKDOWN", label="避险相关性失效标记 (对SPY>0.4)", value=1.0 if (spy_corr is not None and spy_corr > 0.40) else 0.0, status=MetricStatus.OK if spy_corr is not None else MetricStatus.UNAVAILABLE_DEGRADED)
 
             gld_df = bundle.reference_series.get("GLD")
             slv_df = bundle.reference_series.get("SLV")
+            xau_df = bundle.reference_series.get("XAUUSD")
+            xag_df = bundle.reference_series.get("XAGUSD")
+
             if gld_df is not None and not gld_df.empty and bundle.symbol != "GLD":
                 gld_rets = _finite_returns(gld_df["value"])
                 gld_vol20, _ = _ann_vol(gld_rets, 20)
@@ -468,28 +525,45 @@ def compute_quant_snapshot(
                 if gld_vol20 and gld_vol20 > 0 and my_vol20 is not None:
                     metrics["Q-PM-VOL-RATIO-GLD"] = QuantMetric(metric_id="Q-PM-VOL-RATIO-GLD", label="相对 GLD 20日波动率倍数", value=_clean_float(my_vol20 / gld_vol20, 3), unit="x")
 
-            # Phase D: Gold/Silver Ratio (GSR) & 60D Mean-Reversion Z-Score
+            # True Gold/Silver Ratio (GSR): prioritize spot/futures ounce ratio (XAUUSD/XAGUSD ~80-90),
+            # fall back transparently to GLD/SLV ETF proxy only when spot series are unavailable.
             gsr_val = None
             gsr_z60 = None
-            if gld_df is not None and not gld_df.empty and slv_df is not None and not slv_df.empty:
-                g_sub = gld_df[["date", "value"]].rename(columns={"value": "gld"}).copy()
-                s_sub = slv_df[["date", "value"]].rename(columns={"value": "slv"}).copy()
-                g_sub["gld"] = pd.to_numeric(g_sub["gld"], errors="coerce")
-                s_sub["slv"] = pd.to_numeric(s_sub["slv"], errors="coerce")
+            gsr_pctile = None
+            gsr_label = "真实盎司金银比 (XAU/XAG)"
+            gsr_note = ""
+            num_df, den_df = None, None
+            if xau_df is not None and not xau_df.empty and xag_df is not None and not xag_df.empty:
+                num_df, den_df = xau_df, xag_df
+                gsr_note = "spot/futures ounce ratio (XAUUSD/XAGUSD)"
+            elif gld_df is not None and not gld_df.empty and slv_df is not None and not slv_df.empty:
+                num_df, den_df = gld_df, slv_df
+                gsr_label = "金银比代理 (GLD/SLV)"
+                gsr_note = "proxy: GLD/SLV ETF价格比（非盎司口径，约×10折合现货金银比）"
+
+            if num_df is not None and den_df is not None:
+                g_sub = num_df[["date", "value"]].rename(columns={"value": "num"}).copy()
+                s_sub = den_df[["date", "value"]].rename(columns={"value": "den"}).copy()
+                g_sub["num"] = pd.to_numeric(g_sub["num"], errors="coerce")
+                s_sub["den"] = pd.to_numeric(s_sub["den"], errors="coerce")
                 m_gs = g_sub.merge(s_sub, on="date", how="inner").dropna()
-                m_gs = m_gs[(m_gs["gld"] > 0) & (m_gs["slv"] > 0)]
+                m_gs = m_gs[(m_gs["num"] > 0) & (m_gs["den"] > 0)]
                 if not m_gs.empty:
-                    ratio_s = (m_gs["gld"] / m_gs["slv"]).astype(float)
-                    gsr_val = _clean_float(float(ratio_s.iloc[-1]), 3)
+                    ratio_s = (m_gs["num"] / m_gs["den"]).astype(float)
+                    cur_gsr = float(ratio_s.iloc[-1])
+                    gsr_val = _clean_float(cur_gsr, 3)
+                    gsr_pctile = _clean_float(float((ratio_s.iloc[-min(250, len(ratio_s)):] <= cur_gsr).mean() * 100.0), 1)
                     if len(ratio_s) >= 20:
                         tail_r = ratio_s.iloc[-min(60, len(ratio_s)):]
                         r_std = float(tail_r.std(ddof=1)) if len(tail_r) >= 2 else 0.0
-                        gsr_z60 = _clean_float((float(tail_r.iloc[-1]) - float(tail_r.mean())) / r_std if r_std > 0 else 0.0, 3)
+                        gsr_z60 = _clean_float((cur_gsr - float(tail_r.mean())) / r_std if r_std > 0 else 0.0, 3)
+
             metrics["Q-PM-GSR"] = QuantMetric(
                 metric_id="Q-PM-GSR",
-                label="金银比代理 (GLD/SLV)",
+                label=gsr_label,
                 value=gsr_val,
                 status=MetricStatus.OK if gsr_val is not None else MetricStatus.UNAVAILABLE_DEGRADED,
+                note=gsr_note,
             )
             metrics["Q-PM-GSR-Z60"] = QuantMetric(
                 metric_id="Q-PM-GSR-Z60",
@@ -497,8 +571,47 @@ def compute_quant_snapshot(
                 value=gsr_z60,
                 status=MetricStatus.OK if gsr_z60 is not None else MetricStatus.UNAVAILABLE_DEGRADED,
             )
+            metrics["Q-PM-GSR-PCTILE"] = QuantMetric(
+                metric_id="Q-PM-GSR-PCTILE",
+                label="金银比 250日分位",
+                value=gsr_pctile,
+                unit="%",
+                status=MetricStatus.OK if gsr_pctile is not None else MetricStatus.UNAVAILABLE_DEGRADED,
+            )
 
-            # Phase D: Short-term 5D vs 60D Volatility Spike Ratio (pulse overheat detector)
+            # GDX/GLD relative strength (miner operating leverage vs equity Beta / AISC cost drag)
+            gdx_gld_ratio = None
+            gdx_rel_20d = None
+            if gdx_df is not None and not gdx_df.empty and gld_df is not None and not gld_df.empty:
+                m_mg = gdx_df[["date", "value"]].rename(columns={"value": "gdx"}).merge(
+                    gld_df[["date", "value"]].rename(columns={"value": "gld"}), on="date", how="inner"
+                )
+                m_mg["gdx"] = pd.to_numeric(m_mg["gdx"], errors="coerce")
+                m_mg["gld"] = pd.to_numeric(m_mg["gld"], errors="coerce")
+                m_mg = m_mg.dropna()
+                m_mg = m_mg[(m_mg["gdx"] > 0) & (m_mg["gld"] > 0)]
+                if not m_mg.empty:
+                    mg_ratio = (m_mg["gdx"] / m_mg["gld"]).astype(float)
+                    gdx_gld_ratio = _clean_float(float(mg_ratio.iloc[-1]), 4)
+                    if len(mg_ratio) >= 20:
+                        base_r = float(mg_ratio.iloc[-20])
+                        if base_r > 0:
+                            gdx_rel_20d = _clean_float((float(mg_ratio.iloc[-1]) / base_r - 1.0) * 100.0, 2)
+            metrics["Q-PM-GDX-GLD-RATIO"] = QuantMetric(
+                metric_id="Q-PM-GDX-GLD-RATIO",
+                label="金矿相对实物金强弱比 (GDX/GLD)",
+                value=gdx_gld_ratio,
+                status=MetricStatus.OK if gdx_gld_ratio is not None else MetricStatus.UNAVAILABLE_DEGRADED,
+            )
+            metrics["Q-PM-GDX-REL-20D"] = QuantMetric(
+                metric_id="Q-PM-GDX-REL-20D",
+                label="GDX 相对 GLD 20日超额变动",
+                value=gdx_rel_20d,
+                unit="%",
+                status=MetricStatus.OK if gdx_rel_20d is not None else MetricStatus.UNAVAILABLE_DEGRADED,
+            )
+
+            # Short-term 5D vs 60D Volatility Spike Ratio (pulse overheat detector)
             vol5_val, _ = _ann_vol(bars["ret"], 5)
             vol60_val = metrics["Q-GEN-VOL60"].value
             vol_spike = _clean_float(vol5_val / vol60_val, 3) if (vol5_val is not None and vol60_val and vol60_val > 0) else None
@@ -509,16 +622,6 @@ def compute_quant_snapshot(
                 unit="x",
                 status=MetricStatus.OK if vol_spike is not None else MetricStatus.SHORT_HISTORY,
             )
-
-            if gld_df is not None and slv_df is not None and not gld_df.empty and not slv_df.empty:
-                m_gsr = gld_df[["date", "value"]].rename(columns={"value": "gld"}).merge(slv_df[["date", "value"]].rename(columns={"value": "slv"}), on="date", how="inner")
-                m_gsr = m_gsr[(m_gsr["slv"] > 0) & (m_gsr["gld"] > 0)]
-                if not m_gsr.empty:
-                    gsr_series = m_gsr["gld"] / m_gsr["slv"]
-                    cur_gsr = float(gsr_series.iloc[-1])
-                    pctile = float((gsr_series.iloc[-min(250, len(gsr_series)):] <= cur_gsr).mean() * 100.0)
-                    metrics["Q-PM-GSR"] = QuantMetric(metric_id="Q-PM-GSR", label="GLD/SLV 金银比代理", value=_clean_float(cur_gsr))
-                    metrics["Q-PM-GSR-PCTILE"] = QuantMetric(metric_id="Q-PM-GSR-PCTILE", label="金银比250日分位", value=_clean_float(pctile, 1), unit="%")
 
             if (meta.structure_type or "").upper() == "MINING" and gld_df is not None:
                 _, gld_beta, _ = _corr_and_beta(bars, gld_df, window=60, is_diff=False)

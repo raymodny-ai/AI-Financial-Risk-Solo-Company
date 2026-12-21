@@ -35,7 +35,7 @@ async def test_parallel_specialists_debate_and_clean_provenance_offline(tmp_path
     assert mode_s == "RULE_BASED_FALLBACK"
     assert 2 <= len(briefs) <= 4
     full_roles = [b.department_role for b in briefs if b.focus_mode == "FULL"]
-    assert set(full_roles) == {"股票专职Agent", "宏观联动Agent"}
+    assert set(full_roles) == {"美股基本面与财报排雷官", "市场微结构与择时执行官", "宏观流动性与全球地缘官"}
 
     debate, _ = await run_bull_bear_debate(snap, briefs, rules, HorizonTag.ALLOCATION, router, rounds=2)
     assert len(debate.rounds) == 2
@@ -223,13 +223,17 @@ async def test_phase2_dynamic_specialists_two_stage_debate_and_split_compliance(
     rules_low = evaluate_rules(snap_low, isolated_bundle, HorizonTag.ALLOCATION)
 
     briefs_dyn, _ = await run_specialist_briefs(snap_low, isolated_bundle, HorizonTag.ALLOCATION, LLMRouter(provider="none"))
-    assert [b.department_role for b in briefs_dyn] == ["股票专职Agent", "宏观联动Agent"]
+    assert [b.department_role for b in briefs_dyn] == [
+        "美股基本面与财报排雷官",
+        "市场微结构与择时执行官",
+        "宏观流动性与全球地缘官",
+    ]
 
     # High SPY corr wakes LIGHT_CROSS ETF specialist
     snap_low.metrics["Q-GEN-SPY-CORR60"].value = 0.72
     briefs_high, _ = await run_specialist_briefs(snap_low, isolated_bundle, HorizonTag.ALLOCATION, LLMRouter(provider="none"))
-    assert len(briefs_high) >= 3
-    assert any(b.department_role == "ETF专职Agent" and b.focus_mode == "LIGHT_CROSS" for b in briefs_high)
+    assert len(briefs_high) >= 4
+    assert any(b.department_role == "ETF结构与组合重叠官" and b.focus_mode == "LIGHT_CROSS" for b in briefs_high)
 
     # Verify Debate runs Stage 1 (2 SideArgument calls: BULL & BEAR isolated) + Stage 2 (DebateTranscript)
     debate_router = LLMRouter(provider="openai", openai_api_key="k")

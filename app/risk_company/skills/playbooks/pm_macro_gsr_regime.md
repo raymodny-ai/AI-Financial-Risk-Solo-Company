@@ -1,13 +1,22 @@
 ---
 skill_id: pm_macro_gsr_regime
-name: 贵金属宏观驱动拆解、金银比均值回归与结构排雷框架
+name: 贵金属双维 Regime、跨资产相关性异变与结构排雷框架（2021–2026 实证升级版）
 departments: [specialists, debate]
 asset_classes: [PM_ETF]
-trigger_alerts: [R-PM-GSR-EXTREME, R-PM-PULSE-OVERHEAT, R-PM-FUT-ROLL]
-max_chars: 1400
+trigger_alerts: [R-PM-GSR-EXTREME, R-PM-PULSE-OVERHEAT, R-PM-FUT-ROLL, R-PM-TIPS-HIGH-ZONE, R-PM-HAVEN-VIX-INV]
+max_chars: 2200
 ---
-### 贵金属专项四维排雷框架
-1. **宏观驱动 Regime 拆解**：优先调用 `pm_regime_diagnostics` 工具并结合 `Q-PM-TIPS-CORR60` 与 `Q-PM-DXY-CORR60`，明确区分当前行情属于 **「实际利率主导」** 还是 **「央行购金/地缘避险脱钩驱动」**；若属纯地缘避险溢价，必须警示事件缓和后的快速回吐风险。
-2. **金银比极端均值回归与白银工业属性切换**：核查金银比代理（`Q-PM-GSR`）及 60 日 Z-Score（`Q-PM-GSR-Z60`）；对白银/高波标的同步核查相对 GLD 波动率倍数（`Q-PM-VOL-RATIO-GLD`），警惕经济衰退预期下白银工业属性引发的杀跌放大。
-3. **脉冲过热与均线回撤防线**：核查 20 日均线乖离率（`Q-TECH-MA20-DEV`）与 5D/60D 波动率突增倍数（`Q-PM-VOL-SPIKE`），一旦触发 `R-PM-PULSE-OVERHEAT`，坚决提示分批低吸、禁止高位追涨。
-4. **底层载体结构性陷阱**：严格区分实物交割型 ETF（`PHYSICAL`，如 GLD/SLV）、期货展期型（`FUTURES`，核查 `Q-PM-ROLL-COST`）、杠杆反向型（`LEVERAGED`，严禁长线配置）与矿业股 ETF（`MINING`，叠加股市 Beta 与矿企成本风险）。
+### 贵金属专项五维排雷框架（融合 2021–2026 跨资产相关性实证）
+
+1. **计量口径铁律（收益率变动 vs 价格水平）**：
+   - 严禁仅凭价格水平相关性误判“实际利率或美元失效”！央行购金可永久抬高金价底部中枢导致水平相关性反转，但**一阶差分/收益率变动口径**下美元体系（`Q-PM-DXY-CORR60`/`Q-PM-UUP-CORR60`）250 日滚动从未转正，始终是第一稳定负相关锚；10Y TIPS 实际利率在绝对水位突破 **2.0%–2.5%** 后会强势重夺边际定价权。
+2. **双维 Regime 诊断 + 两大先行拐点**：
+   - 必须调用 `pm_regime_diagnostics` 分离 **主宏观 Regime**（高实际利率重锚 / 紧缩强平避险失效 / 传统利率主导 / 去美元化脱钩）与 **盘口叠加标签**（脉冲过热 / 白银高波 / 油涨金跌）。
+   - 紧盯避险恢复两大拐点：① `Q-PM-TIPS-LEVEL` 是否回落至 **2.5% / 2.0%** 下方；② `Q-PM-VIX-CORR60` 是否**由负转正**。
+3. **三条件避险有效性检验（破除“无条件避险”幻想）**：
+   - 当 ① 10Y TIPS ≥ 2.0–2.5% ② 能源/地缘冲击引发二次通胀与鹰派加息（`Q-PM-OIL-CORR60 < 0` 出现“油涨金跌”悖论）③ 股市抛售伴随杠杆强平保证金追缴（`Q-PM-VIX-CORR60 < -0.15` 且 `Q-GEN-SPY-CORR60 > 0.35`）时，黄金极易与股市同跌！此时即时防波堤应切向美元现金/超短债（BIL/SHY）或美元多头（UUP）。
+4. **同源高弹性替代 vs 有效分散纪律**：
+   - 白银（SLV，与金相关 +0.81~+0.87、Beta ~1.55）与金矿股（GDX/GDXJ/SIL，近1年相关 +0.85~+0.88，叠加股市 Beta 与 AISC 成本杠杆）属于**同源高弹性进攻工具，绝非组合分散器**，必须与黄金合并计入同一**「贵金属风险预算」**；结合 `Q-PM-GSR`/`Q-PM-GSR-Z60` 与 `Q-PM-GDX-REL-20D` 辨别轮动性价比与极端回撤风险。
+5. **结构陷阱 + 美元/人民币双本位汇率视角**：
+   - 严守实物（`PHYSICAL`）/ 期货展期（`FUTURES`，查 `Q-PM-ROLL-COST`）/ 杠杆（`LEVERAGED`，长线一票否决）/ 矿业（`MINING`）结构纪律；
+   - 针对中国本位投资者持有人民币黄金（Au99.99 / 518880），核查 `Q-PM-CNY-DELTA60`：人民币贬值期汇率提供天然负相关衰减与缓冲（削弱美元负相关 28%–47%），而人民币升值通道则构成显著汇兑拖累。

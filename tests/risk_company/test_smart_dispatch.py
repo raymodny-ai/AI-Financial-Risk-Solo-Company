@@ -127,11 +127,11 @@ async def test_llm_dispatch_selects_seats_and_runs_custom_specialist_with_proven
     )
 
     assert mode == "LIVE"
-    assert dispatch_plan["selected_seats"] == ["stock_specialist"]
+    assert dispatch_plan["selected_seats"] == ["stock_fundamentals_specialist"]
     assert len(dispatch_plan["custom_specialists"]) == 1
     assert len(reports) == 2
     roles = [r.department_role for r in reports]
-    assert "股票专职Agent" in roles
+    assert "美股基本面与财报排雷官" in roles
     assert "半导体晶圆代工与资本开支周期专家" in roles
     assert any(r.is_custom for r in reports)
     assert not any("贵金属" in r for r in roles)
