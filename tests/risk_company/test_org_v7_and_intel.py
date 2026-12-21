@@ -290,3 +290,111 @@ def test_v7_mcp_roster_microstructure_worldmonitor_and_mirofish(tmp_path, monkey
         clear_resonance_cache()
         clear_worldmonitor_cache()
         fastapi_app.dependency_overrides.clear()
+
+
+@respx.mock
+def test_pm_intel_feeds_sync_fx_cross_asset_cftc_cot_sge_premium_and_aisc(tmp_path):
+    from app.risk_company.data_providers.adapters.pm_intel_feeds import (
+        CFTC_DISAGG_URL,
+        EASTMONEY_AU9999_KLINE_URL,
+        PmIntelFeedsAdapter,
+    )
+
+    feeds = tmp_path / "feeds"
+    ensure_seed_samples(feeds)
+
+    # Build 80 trading days of mock Yahoo chart JSON for all 26 symbols
+    base_ts = [int(pd.Timestamp(date(2025, 10, 1) + timedelta(days=i)).timestamp()) for i in range(120) if (date(2025, 10, 1) + timedelta(days=i)).weekday() < 5]
+
+    def _yahoo_json(base_val, slope):
+        return {
+            "chart": {
+                "result": [
+                    {
+                        "timestamp": base_ts,
+                        "indicators": {"quote": [{"close": [round(base_val + i * slope, 4) for i in range(len(base_ts))]}]},
+                    }
+                ]
+            }
+        }
+
+    # Mock specific values so we can verify exact deterministic true GSR (~86) and SGE premium!
+    price_map = {
+        "GC=F": (3500.0, 1.5),      # latest ~3626
+        "SI=F": (40.0, 0.025),      # latest ~42.1 -> GSR ~86.1
+        "CNY=X": (6.70, 0.0001),    # latest ~6.708
+        "BZ=F": (82.0, 0.08),
+        "HG=F": (5.2, 0.003),
+        "ZAR=X": (17.5, 0.004),
+        "CHF=X": (0.86, 0.0002),
+        "AUDUSD=X": (0.64, 0.0002),
+        "JPY=X": (158.0, 0.04),
+        "510300.SS": (3.95, 0.002),
+        "518880.SS": (7.30, 0.003),
+    }
+
+    def _yahoo_handler(request):
+        sym = request.url.path.split("/")[-1]
+        b, sl = price_map.get(sym, (50.0, 0.05))
+        return httpx.Response(200, json=_yahoo_json(b, sl))
+
+    respx.get(url__startswith="https://query1.finance.yahoo.com/v8/finance/chart/").mock(side_effect=_yahoo_handler)
+
+    # Mock CFTC official Disaggregated COT JSON (20 weeks, latest is highest -> 100% percentile)
+    cftc_rows = [
+        {
+            "report_date_as_yyyy_mm_dd": (date(2025, 8, 5) + timedelta(days=7 * i)).isoformat() + "T00:00:00.000",
+            "m_money_positions_long_all": str(100000 + i * 2500),
+            "m_money_positions_short_all": "20000",
+            "open_interest_all": "450000",
+        }
+        for i in range(20)
+    ]
+    respx.get(CFTC_DISAGG_URL).mock(return_value=httpx.Response(200, json=cftc_rows))
+
+    # Mock EastMoney SGE Au99.99 klines (~790 RMB/g vs ~782 parity -> positive ~+1.0% onshore premium)
+    sge_klines = [
+        f"{(date(2025, 10, 1) + timedelta(days=i)).isoformat()},{round(765.0 + i * 0.22, 2)}"
+        for i in range(120)
+        if (date(2025, 10, 1) + timedelta(days=i)).weekday() < 5
+    ]
+    respx.get(EASTMONEY_AU9999_KLINE_URL).mock(
+        return_value=httpx.Response(200, json={"data": {"code": "AU9999", "klines": sge_klines}})
+    )
+
+    adapter = PmIntelFeedsAdapter(feeds_dir=feeds)
+    res = adapter.sync_now(fundamentals_overrides={"aisc_usd_oz": 1580.0, "cb_ytd_tonnes": 675.0})
+    assert res["ok"] is True
+    assert res["yahoo_cross_asset"]["synced_count"] >= 20
+    assert res["cftc_cot"]["ok"] is True
+    assert res["cftc_cot"]["synced"]["CFTC_COT_GOLD"]["pctile_3y"] == 100.0
+    assert res["sge_au9999"]["ok"] is True
+
+    # Now compute QuantSnapshot for GLD and verify EVERY new deterministic metric populated!
+    provider = UserFeedDataProvider(feeds)
+    bundle = provider.load_bundle("GLD", AssetClass.PM_ETF, as_of_date=date(2026, 2, 20))
+    snap = compute_quant_snapshot(bundle, provider, HorizonTag.ALLOCATION, as_of_date=date(2026, 2, 20))
+
+    assert 75.0 <= snap.metrics["Q-PM-GSR"].value <= 95.0
+    assert "XAU/XAG" in snap.metrics["Q-PM-GSR"].label
+    assert snap.metrics["Q-PM-COT-PCTILE"].value == 100.0
+    assert snap.metrics["Q-PM-SGE-AU9999"].value is not None
+    assert snap.metrics["Q-PM-SGE-PREM-PCT"].value is not None
+    assert snap.metrics["Q-PM-CN-CSI300-CORR60"].value is not None
+    assert snap.metrics["Q-PM-CB-BUYING-YTD"].value == 675.0
+    assert snap.metrics["Q-PM-AISC-BENCHMARK"].value == 1580.0
+    assert snap.metrics["Q-PM-AISC-MARGIN-PCT"].value > 50.0
+    for mid in (
+        "Q-PM-BRENT-CORR60",
+        "Q-PM-USDZAR-CORR60",
+        "Q-PM-USDCHF-CORR60",
+        "Q-PM-AUDUSD-CORR60",
+        "Q-PM-USDJPY-CORR60",
+        "Q-PM-COPPER-CORR60",
+        "Q-PM-PPLT-CORR60",
+        "Q-PM-EEM-CORR60",
+        "Q-PM-TLT-CORR60",
+        "Q-PM-BTC-CORR60",
+    ):
+        assert mid in snap.metrics and snap.metrics[mid].value is not None
+

@@ -225,14 +225,32 @@ class PmRegimeDiagnosticsTool(ReadOnlyTool):
             ("uup_corr", uup_corr),
             ("vix_corr", vix_corr),
             ("oil_corr", oil_corr),
+            ("brent_corr", _val("Q-PM-BRENT-CORR60")),
+            ("usdzar_corr", _val("Q-PM-USDZAR-CORR60")),
+            ("copper_corr", _val("Q-PM-COPPER-CORR60")),
             ("hy_oas", hy_oas),
             ("cny_delta60", cny_delta),
+            ("cot_pctile", _val("Q-PM-COT-PCTILE")),
+            ("sge_prem_pct", _val("Q-PM-SGE-PREM-PCT")),
+            ("cn_csi300_corr60", _val("Q-PM-CN-CSI300-CORR60")),
+            ("aisc_margin_pct", _val("Q-PM-AISC-MARGIN-PCT")),
         ):
             if v is not None:
                 out_metrics[k] = round(v, 4)
 
         struct_note = f"底层结构={struct}" if args.include_structure_check else ""
         overlay_str = ",".join(overlay_tags) if overlay_tags else "NONE"
+        cot_v = _val("Q-PM-COT-PCTILE")
+        sge_p = _val("Q-PM-SGE-PREM-PCT")
+        aisc_m = _val("Q-PM-AISC-MARGIN-PCT")
+        extra_bits = []
+        if cot_v is not None:
+            extra_bits.append(f"CFTC-COT分位={cot_v:.1f}%")
+        if sge_p is not None:
+            extra_bits.append(f"上金所溢价={sge_p:+.2f}%")
+        if aisc_m is not None:
+            extra_bits.append(f"金矿AISC安全垫={aisc_m:.1f}%")
+        extra_note = ("；" + "，".join(extra_bits)) if extra_bits else ""
         haven_note = "；⚠️避险失效信号：勿单押黄金对冲股市尾险，可考察BIL/SHY/UUP" if "HAVEN_BREAKDOWN_VIX_INV" in overlay_tags else ""
         return ToolEvidence(
             doc_id=f"tool:pm_regime_diagnostics:{sym}",
@@ -241,7 +259,7 @@ class PmRegimeDiagnosticsTool(ReadOnlyTool):
                 f"{sym} 贵金属双维诊断：主驱动={macro_regime_cn} ({macro_regime}) | "
                 f"叠加标签=[{overlay_str}] | 回归拐点=({tips_inflection}；{vix_inflection})；"
                 f"金银比={gsr if gsr is not None else '--'} (Z60={gsr_z60 if gsr_z60 is not None else '--'})，"
-                f"5D/60D波动突增={vol_spike if vol_spike is not None else '--'}x，{struct_note}{haven_note}。"
+                f"5D/60D波动突增={vol_spike if vol_spike is not None else '--'}x，{struct_note}{extra_note}{haven_note}。"
             ),
             metrics=out_metrics,
         )

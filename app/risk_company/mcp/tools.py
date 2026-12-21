@@ -1,4 +1,4 @@
-"""16 deterministic MCP tools exposing the Solo AI Risk Desk v7.0 kernel to Qoder CN & MCP clients."""
+"""17 deterministic MCP tools exposing the Solo AI Risk Desk v7.0 kernel to Qoder CN & MCP clients."""
 from __future__ import annotations
 
 import asyncio
@@ -21,6 +21,7 @@ from app.risk_company.agents.schemas import ClaimRef
 from app.risk_company.agents.secretary import build_executive_briefing
 from app.risk_company.data_providers.adapters.mirofish import MIROFISH_ADAPTER
 from app.risk_company.data_providers.adapters.multi_resonance import MULTI_RESONANCE_ADAPTER
+from app.risk_company.data_providers.adapters.pm_intel_feeds import PmIntelFeedsAdapter
 from app.risk_company.data_providers.adapters.worldmonitor import WORLDMONITOR_ADAPTER
 from app.risk_company.data_providers.provider import UserFeedDataProvider
 from app.risk_company.data_providers.schemas import AssetClass, HorizonTag, validate_safe_symbol
@@ -267,6 +268,23 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "simulation_id": {"type": "string", "description": "沙盘 simulation_id"},
                 "report_id": {"type": "string", "description": "报告 report_id"},
                 "question": {"type": "string", "description": "当提供 simulation_id 时，可向 Report Agent 追问具体二阶推演情景"},
+            },
+        },
+    },
+    {
+        "name": "risk_sync_pm_intel_feeds",
+        "description": "一键同步贵金属全栈情报数据源：真金银比(GC=F/SI=F)、布伦特/铜、高负相关外汇直盘(USDZAR/USDCHF/AUDUSD/USDJPY/USDCNY)、第二梯队跨资产(CPER/PPLT/PALL/EEM/EFA/TLT/TIP/BND/BTC)、CFTC官方黄金白银COT净多头、上金所Au99.99与沪深300及季度央行购金/AISC基线。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "include_yahoo": {"type": "boolean", "default": True},
+                "include_cftc": {"type": "boolean", "default": True},
+                "include_sge": {"type": "boolean", "default": True},
+                "range_str": {"type": "string", "default": "2y", "description": "Yahoo 历史窗口，默认 2y"},
+                "cb_ytd_tonnes": {"type": "number", "description": "可选更新：全球央行累计净购金吨数"},
+                "cb_latest_quarter_tonnes": {"type": "number", "description": "可选更新：全球央行最新单季净购金吨数"},
+                "aisc_usd_oz": {"type": "number", "description": "可选更新：全球金矿全维持成本基准 AISC ($/oz)"},
+                "as_of_quarter": {"type": "string", "description": "可选更新：季报口径标签（如 2026Q4）"},
             },
         },
     },
@@ -894,6 +912,21 @@ def _tool_mirofish_poll_report(args: Dict[str, Any], db: Session, runner: Any) -
     )
 
 
+def _tool_sync_pm_intel_feeds(args: Dict[str, Any], db: Session, runner: Any) -> Dict[str, Any]:
+    adapter = PmIntelFeedsAdapter(feeds_dir=_get_feeds_dir(runner))
+    overrides: Dict[str, Any] = {}
+    for k in ("cb_ytd_tonnes", "cb_latest_quarter_tonnes", "aisc_usd_oz", "as_of_quarter"):
+        if args.get(k) is not None:
+            overrides[k] = args[k]
+    return adapter.sync_now(
+        include_yahoo=bool(args.get("include_yahoo", True)),
+        include_cftc=bool(args.get("include_cftc", True)),
+        include_sge=bool(args.get("include_sge", True)),
+        fundamentals_overrides=overrides or None,
+        range_str=str(args.get("range_str") or "2y"),
+    )
+
+
 _HANDLERS = {
     "risk_get_briefing": _tool_get_briefing,
     "risk_manage_watchlist": _tool_manage_watchlist,
@@ -911,11 +944,12 @@ _HANDLERS = {
     "risk_get_worldmonitor_brief": _tool_get_worldmonitor_brief,
     "risk_mirofish_submit_sim": _tool_mirofish_submit_sim,
     "risk_mirofish_poll_report": _tool_mirofish_poll_report,
+    "risk_sync_pm_intel_feeds": _tool_sync_pm_intel_feeds,
 }
 
 
 def dispatch_tool_call(name: str, arguments: Dict[str, Any], db: Session, runner: Any = None) -> Dict[str, Any]:
-    """Execute one of the 16 deterministic MCP tools and return a JSON-serializable dict."""
+    """Execute one of the 17 deterministic MCP tools and return a JSON-serializable dict."""
     handler = _HANDLERS.get(name)
     if handler is None:
         raise KeyError(f"Unknown MCP tool: {name}")

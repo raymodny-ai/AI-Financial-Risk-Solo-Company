@@ -471,10 +471,17 @@ def compute_quant_snapshot(
 
             tips_df = bundle.reference_series.get("DFII10")
             dxy_df = bundle.reference_series.get("DTWEXBGS")
+            if dxy_df is None or dxy_df.empty:
+                dxy_df = bundle.reference_series.get("DXY")
             vix_df = bundle.reference_series.get("VIXCLS")
             if vix_df is None or vix_df.empty:
                 vix_df = bundle.reference_series.get("VIX")
+            brent_df = bundle.reference_series.get("BRENT")
             oil_df = bundle.reference_series.get("DCOILWTICO")
+            if oil_df is None or oil_df.empty:
+                oil_df = bundle.reference_series.get("WTI")
+            if oil_df is None or oil_df.empty:
+                oil_df = brent_df
             if oil_df is None or oil_df.empty:
                 oil_df = bundle.reference_series.get("USO")
             uup_df = bundle.reference_series.get("UUP")
@@ -482,14 +489,35 @@ def compute_quant_snapshot(
             t10yie_df = bundle.reference_series.get("T10YIE")
             t10y2y_df = bundle.reference_series.get("T10Y2Y")
             hy_oas_df = bundle.reference_series.get("BAMLH0A0HYM2")
-            cny_df = bundle.reference_series.get("DEXCHUS")
+            cny_df = bundle.reference_series.get("USDCNY")
+            if cny_df is None or cny_df.empty:
+                cny_df = bundle.reference_series.get("DEXCHUS")
 
             # Strict first-difference / return correlation (never raw price levels, per 2021-2026 gold study)
             tips_corr, _, tips_delta = _corr_and_beta(bars, tips_df, window=60, is_diff=True)
             dxy_corr, _, dxy_delta = _corr_and_beta(bars, dxy_df, window=60, is_diff=False)
             vix_corr, _, _ = _corr_and_beta(bars, vix_df, window=60, is_diff=True)
             oil_corr, _, _ = _corr_and_beta(bars, oil_df, window=60, is_diff=False)
+            brent_corr, _, _ = _corr_and_beta(bars, brent_df, window=60, is_diff=False)
             uup_corr, _, _ = _corr_and_beta(bars, uup_df, window=60, is_diff=False)
+
+            # High-negative-correlation FX direct pairs & Tier-2 cross-asset benchmarks
+            usdzar_corr, _, _ = _corr_and_beta(bars, bundle.reference_series.get("USDZAR"), window=60, is_diff=False)
+            usdchf_corr, _, _ = _corr_and_beta(bars, bundle.reference_series.get("USDCHF"), window=60, is_diff=False)
+            audusd_corr, _, _ = _corr_and_beta(bars, bundle.reference_series.get("AUDUSD"), window=60, is_diff=False)
+            usdjpy_corr, _, _ = _corr_and_beta(bars, bundle.reference_series.get("USDJPY"), window=60, is_diff=False)
+            copper_df = bundle.reference_series.get("COPPER")
+            if copper_df is None or copper_df.empty:
+                copper_df = bundle.reference_series.get("CPER")
+            copper_corr, _, _ = _corr_and_beta(bars, copper_df, window=60, is_diff=False)
+            pplt_corr, _, _ = _corr_and_beta(bars, bundle.reference_series.get("PPLT"), window=60, is_diff=False)
+            pall_corr, _, _ = _corr_and_beta(bars, bundle.reference_series.get("PALL"), window=60, is_diff=False)
+            eem_corr, _, _ = _corr_and_beta(bars, bundle.reference_series.get("EEM"), window=60, is_diff=False)
+            efa_corr, _, _ = _corr_and_beta(bars, bundle.reference_series.get("EFA"), window=60, is_diff=False)
+            tlt_corr, _, _ = _corr_and_beta(bars, bundle.reference_series.get("TLT"), window=60, is_diff=False)
+            tip_corr, _, _ = _corr_and_beta(bars, bundle.reference_series.get("TIP"), window=60, is_diff=False)
+            bnd_corr, _, _ = _corr_and_beta(bars, bundle.reference_series.get("BND"), window=60, is_diff=False)
+            btc_corr, _, _ = _corr_and_beta(bars, bundle.reference_series.get("BTCUSD"), window=60, is_diff=False)
 
             tips_level = _latest_ref_val(tips_df, 3)
             breakeven_10y = _latest_ref_val(t10yie_df, 3)
@@ -501,11 +529,30 @@ def compute_quant_snapshot(
             metrics["Q-PM-TIPS-CORR60"] = QuantMetric(metric_id="Q-PM-TIPS-CORR60", label="与 10Y TIPS 实际利率 60日变动相关性", value=tips_corr, status=MetricStatus.OK if tips_corr is not None else MetricStatus.UNAVAILABLE_DEGRADED)
             metrics["Q-PM-TIPS-DELTA60"] = QuantMetric(metric_id="Q-PM-TIPS-DELTA60", label="60日实际利率变化", value=tips_delta, unit="%", status=MetricStatus.OK if tips_delta is not None else MetricStatus.UNAVAILABLE_DEGRADED)
             metrics["Q-PM-TIPS-LEVEL"] = QuantMetric(metric_id="Q-PM-TIPS-LEVEL", label="10Y TIPS 实际利率绝对水位", value=tips_level, unit="%", status=MetricStatus.OK if tips_level is not None else MetricStatus.UNAVAILABLE_DEGRADED)
-            metrics["Q-PM-DXY-CORR60"] = QuantMetric(metric_id="Q-PM-DXY-CORR60", label="与广义美元指数 60日收益相关性", value=dxy_corr, status=MetricStatus.OK if dxy_corr is not None else MetricStatus.UNAVAILABLE_DEGRADED)
+            metrics["Q-PM-DXY-CORR60"] = QuantMetric(metric_id="Q-PM-DXY-CORR60", label="与美元指数 60日收益相关性", value=dxy_corr, status=MetricStatus.OK if dxy_corr is not None else MetricStatus.UNAVAILABLE_DEGRADED)
             metrics["Q-PM-DXY-DELTA60"] = QuantMetric(metric_id="Q-PM-DXY-DELTA60", label="60日美元指数变动", value=dxy_delta, status=MetricStatus.OK if dxy_delta is not None else MetricStatus.UNAVAILABLE_DEGRADED)
             metrics["Q-PM-UUP-CORR60"] = QuantMetric(metric_id="Q-PM-UUP-CORR60", label="与美元 ETF (UUP) 60日收益相关性", value=uup_corr, status=MetricStatus.OK if uup_corr is not None else MetricStatus.UNAVAILABLE_DEGRADED)
             metrics["Q-PM-VIX-CORR60"] = QuantMetric(metric_id="Q-PM-VIX-CORR60", label="与 VIX 日变动 60日相关性 (负=强平避险失效)", value=vix_corr, status=MetricStatus.OK if vix_corr is not None else MetricStatus.UNAVAILABLE_DEGRADED)
             metrics["Q-PM-OIL-CORR60"] = QuantMetric(metric_id="Q-PM-OIL-CORR60", label="与原油 60日收益相关性 (负=油涨金跌悖论)", value=oil_corr, status=MetricStatus.OK if oil_corr is not None else MetricStatus.UNAVAILABLE_DEGRADED)
+            if brent_corr is not None:
+                metrics["Q-PM-BRENT-CORR60"] = QuantMetric(metric_id="Q-PM-BRENT-CORR60", label="与布伦特原油 (BZ=F) 60日收益相关性", value=brent_corr)
+            for mid_fx, lbl_fx, val_fx in (
+                ("Q-PM-USDZAR-CORR60", "与美元/南非兰特 (USD/ZAR) 60日相关性", usdzar_corr),
+                ("Q-PM-USDCHF-CORR60", "与美元/瑞郎 (USD/CHF) 60日相关性", usdchf_corr),
+                ("Q-PM-AUDUSD-CORR60", "与澳元/美元 (AUD/USD) 60日相关性", audusd_corr),
+                ("Q-PM-USDJPY-CORR60", "与美元/日元 (USD/JPY) 60日相关性", usdjpy_corr),
+                ("Q-PM-COPPER-CORR60", "与国际铜 (HG=F/CPER) 60日相关性", copper_corr),
+                ("Q-PM-PPLT-CORR60", "与实物铂金 (PPLT) 60日相关性", pplt_corr),
+                ("Q-PM-PALL-CORR60", "与实物钯金 (PALL) 60日相关性", pall_corr),
+                ("Q-PM-EEM-CORR60", "与新兴市场股票 (EEM) 60日相关性", eem_corr),
+                ("Q-PM-EFA-CORR60", "与发达非美股票 (EFA) 60日相关性", efa_corr),
+                ("Q-PM-TLT-CORR60", "与20Y+美债价格 (TLT) 60日相关性", tlt_corr),
+                ("Q-PM-TIP-CORR60", "与TIPS通胀债价格 (TIP) 60日相关性", tip_corr),
+                ("Q-PM-BND-CORR60", "与美国综合债 (BND) 60日相关性", bnd_corr),
+                ("Q-PM-BTC-CORR60", "与比特币 (BTC) 60日相关性", btc_corr),
+            ):
+                if val_fx is not None:
+                    metrics[mid_fx] = QuantMetric(metric_id=mid_fx, label=lbl_fx, value=val_fx)
             metrics["Q-PM-BREAKEVEN-10Y"] = QuantMetric(metric_id="Q-PM-BREAKEVEN-10Y", label="10Y 盈亏平衡通胀预期 (T10YIE)", value=breakeven_10y, unit="%", status=MetricStatus.OK if breakeven_10y is not None else MetricStatus.UNAVAILABLE_DEGRADED)
             metrics["Q-PM-YIELD-SPREAD"] = QuantMetric(metric_id="Q-PM-YIELD-SPREAD", label="10Y-2Y 美债期限利差 (T10Y2Y)", value=yield_spread, unit="%", status=MetricStatus.OK if yield_spread is not None else MetricStatus.UNAVAILABLE_DEGRADED)
             metrics["Q-PM-HY-OAS"] = QuantMetric(metric_id="Q-PM-HY-OAS", label="美国高收益信用利差 OAS (BIS金融条件)", value=hy_oas_level, unit="%", status=MetricStatus.OK if hy_oas_level is not None else MetricStatus.UNAVAILABLE_DEGRADED)
@@ -627,8 +674,106 @@ def compute_quant_snapshot(
                 _, gld_beta, _ = _corr_and_beta(bars, gld_df, window=60, is_diff=False)
                 metrics["Q-PM-GLD-BETA"] = QuantMetric(metric_id="Q-PM-GLD-BETA", label="矿业 ETF 对 GLD β", value=gld_beta, status=MetricStatus.OK if gld_beta is not None else MetricStatus.UNAVAILABLE_DEGRADED)
 
-            if meta.cot_net_long_pctile is not None:
-                metrics["Q-PM-COT-PCTILE"] = QuantMetric(metric_id="Q-PM-COT-PCTILE", label="COT 净多头拥挤度分位", value=_clean_float(meta.cot_net_long_pctile, 1), unit="%")
+            # Official CFTC Disaggregated COT Managed Money Net Long percentile (live CFTC takes priority over stale static metadata)
+            cot_pctile = None
+            cot_net_long = None
+            is_silver_sym = bundle.symbol.upper() in {"SLV", "SIL", "AGQ", "SIVR", "PSLV"}
+            cot_df = bundle.reference_series.get("CFTC_COT_SILVER" if is_silver_sym else "CFTC_COT_GOLD")
+            if cot_df is not None and not cot_df.empty and "value" in cot_df.columns:
+                cot_s = pd.to_numeric(cot_df["value"], errors="coerce").dropna()
+                if len(cot_s) >= 12:
+                    cot_net_long = _clean_float(float(cot_s.iloc[-1]), 0)
+                    cot_pctile = _clean_float(float((cot_s <= float(cot_s.iloc[-1])).mean() * 100.0), 1)
+            if cot_pctile is None:
+                cot_pctile = meta.cot_net_long_pctile
+            if cot_pctile is not None:
+                metrics["Q-PM-COT-PCTILE"] = QuantMetric(
+                    metric_id="Q-PM-COT-PCTILE",
+                    label="CFTC COT 管理基金净多头拥挤度分位 (3Y)",
+                    value=_clean_float(cot_pctile, 1),
+                    unit="%",
+                )
+            if cot_net_long is not None:
+                metrics["Q-PM-COT-NET-LONG"] = QuantMetric(
+                    metric_id="Q-PM-COT-NET-LONG",
+                    label="CFTC COT 管理基金最新净多头持仓",
+                    value=cot_net_long,
+                    unit="手",
+                )
+
+            # China domestic SGE Au99.99 real-time onshore-offshore premium & CSI300 linkage
+            sge_df = bundle.reference_series.get("SGE_AU9999")
+            cn_etf_df = bundle.reference_series.get("CN_518880")
+            csi300_df = bundle.reference_series.get("CSI300")
+            sge_latest = _latest_ref_val(sge_df, 2)
+            xau_latest = _latest_ref_val(xau_df, 2)
+            cny_latest = _latest_ref_val(cny_df, 4)
+            if sge_latest is not None:
+                metrics["Q-PM-SGE-AU9999"] = QuantMetric(
+                    metric_id="Q-PM-SGE-AU9999",
+                    label="上金所 Au99.99 最新价",
+                    value=sge_latest,
+                    unit="元/克",
+                )
+                if xau_latest is not None and cny_latest is not None and xau_latest > 0 and cny_latest > 0:
+                    rmb_parity = (xau_latest * cny_latest) / 31.1035
+                    sge_prem_pct = _clean_float((sge_latest / rmb_parity - 1.0) * 100.0, 2)
+                    metrics["Q-PM-SGE-PREM-PCT"] = QuantMetric(
+                        metric_id="Q-PM-SGE-PREM-PCT",
+                        label="上金所 Au99.99 境内外实时溢价率",
+                        value=sge_prem_pct,
+                        unit="%",
+                        note=f"理论折算平价={rmb_parity:.2f}元/克 (XAUUSD={xau_latest}, USDCNY={cny_latest})",
+                    )
+            cn_gold_for_corr = sge_df if (sge_df is not None and len(sge_df) >= 20) else cn_etf_df
+            if cn_gold_for_corr is not None and not cn_gold_for_corr.empty and csi300_df is not None and not csi300_df.empty:
+                m_cn = cn_gold_for_corr[["date", "value"]].rename(columns={"value": "g"}).merge(
+                    csi300_df[["date", "value"]].rename(columns={"value": "idx"}), on="date", how="inner"
+                )
+                m_cn["g_r"] = pd.to_numeric(m_cn["g"], errors="coerce").pct_change()
+                m_cn["i_r"] = pd.to_numeric(m_cn["idx"], errors="coerce").pct_change()
+                m_cn = m_cn.dropna(subset=["g_r", "i_r"])
+                if len(m_cn) >= 15:
+                    tail_cn = m_cn.iloc[-min(60, len(m_cn)):]
+                    cn_corr = _clean_float(float(tail_cn["g_r"].corr(tail_cn["i_r"])), 3)
+                    if cn_corr is not None:
+                        metrics["Q-PM-CN-CSI300-CORR60"] = QuantMetric(
+                            metric_id="Q-PM-CN-CSI300-CORR60",
+                            label="人民币黄金 (Au99.99/518880) 与沪深300 60日相关性",
+                            value=cn_corr,
+                        )
+
+            # Quarterly fundamentals: WGC Central Bank buying & Global Miner AISC margin buffer
+            pm_fund = provider.load_pm_fundamentals() if hasattr(provider, "load_pm_fundamentals") else {}
+            if pm_fund:
+                cb_map = pm_fund.get("central_bank_net_purchases_tonnes") or {}
+                cb_ytd = cb_map.get("2026_ytd_q1_q3") or cb_map.get("annualized_run_rate_tonnes")
+                if cb_ytd is not None:
+                    metrics["Q-PM-CB-BUYING-YTD"] = QuantMetric(
+                        metric_id="Q-PM-CB-BUYING-YTD",
+                        label=f"全球央行净购金 ({pm_fund.get('as_of_quarter', '季报')})",
+                        value=_clean_float(float(cb_ytd), 1),
+                        unit="吨",
+                        note=f"最新单季={cb_map.get('latest_quarter_tonnes', '--')}吨，年化趋势={cb_map.get('annualized_run_rate_tonnes', '--')}吨",
+                    )
+                aisc_val = pm_fund.get("global_gold_aisc_usd_oz")
+                if aisc_val is not None and float(aisc_val) > 0:
+                    aisc_f = float(aisc_val)
+                    metrics["Q-PM-AISC-BENCHMARK"] = QuantMetric(
+                        metric_id="Q-PM-AISC-BENCHMARK",
+                        label="全球金矿全维持成本基准 (AISC)",
+                        value=_clean_float(aisc_f, 1),
+                        unit="$/oz",
+                    )
+                    if xau_latest is not None and xau_latest > 0:
+                        margin_pct = _clean_float((xau_latest - aisc_f) / xau_latest * 100.0, 1)
+                        metrics["Q-PM-AISC-MARGIN-PCT"] = QuantMetric(
+                            metric_id="Q-PM-AISC-MARGIN-PCT",
+                            label="金矿行业实时盈利安全垫 ((XAU-AISC)/XAU)",
+                            value=margin_pct,
+                            unit="%",
+                        )
+
             if meta.roll_cost_annual_pct is not None:
                 metrics["Q-PM-ROLL-COST"] = QuantMetric(metric_id="Q-PM-ROLL-COST", label="期货展期年化成本", value=_clean_float(meta.roll_cost_annual_pct, 2), unit="%")
             if meta.holdings_tonnes_change_20d is not None:

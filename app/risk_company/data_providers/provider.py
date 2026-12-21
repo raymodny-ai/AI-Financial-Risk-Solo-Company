@@ -290,6 +290,17 @@ class UserFeedDataProvider:
         out["rf"] = 0.0
         return out if not out.empty else None
 
+    def load_pm_fundamentals(self) -> Dict[str, Any]:
+        """Load low-frequency quarterly PM fundamentals (WGC/IMF central bank buying & global miner AISC)."""
+        path = self._safe_feed_path("reference", "pm_fundamentals.json")
+        if not path.exists():
+            return {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
     def _load_metadata(self, symbol: str, asset_class: AssetClass) -> AssetMetadata:
         sym = validate_safe_symbol(symbol)
         meta_path = self._safe_feed_path("metadata", f"{sym}.json")
@@ -356,10 +367,35 @@ class UserFeedDataProvider:
             "GLD",
             "SLV",
             "GDX",
+            "GDXJ",
             "UUP",
             "USO",
             "XAUUSD",
             "XAGUSD",
+            "COPPER",
+            "BRENT",
+            "WTI",
+            "USDZAR",
+            "USDCHF",
+            "AUDUSD",
+            "USDJPY",
+            "USDCNY",
+            "DXY",
+            "CPER",
+            "PPLT",
+            "PALL",
+            "EEM",
+            "EFA",
+            "TLT",
+            "TIP",
+            "BND",
+            "BTCUSD",
+            "US10Y",
+            "SGE_AU9999",
+            "CN_518880",
+            "CSI300",
+            "CFTC_COT_GOLD",
+            "CFTC_COT_SILVER",
             "DFII10",
             "DTWEXBGS",
             "VIX",

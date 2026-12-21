@@ -5,6 +5,7 @@ import io
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
+import time
 from typing import Any, Dict, List, Optional, Sequence
 
 import httpx
@@ -15,6 +16,14 @@ from app.risk_company.data_providers.adapters.base import ADAPTER_REGISTRY, Exte
 from app.risk_company.data_providers.provider import _atomic_write_csv
 
 logger = logging.getLogger(__name__)
+
+_FRED_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/csv,text/plain,*/*",
+}
 
 DEFAULT_FRED_SERIES = (
     "DFII10",       # 10Y TIPS Real Yield
@@ -75,40 +84,42 @@ class FredMacroAdapter(ExternalFeedAdapter):
         ref_dir = self.feeds_dir / "reference"
         ref_dir.mkdir(parents=True, exist_ok=True)
 
-        for sid in series_ids:
-            clean_sid = str(sid).strip().upper()
-            try:
-                with httpx.Client(timeout=self.timeout_seconds, follow_redirects=True) as client:
+        with httpx.Client(timeout=self.timeout_seconds, headers=_FRED_HEADERS, follow_redirects=True) as client:
+            for idx, sid in enumerate(series_ids):
+                clean_sid = str(sid).strip().upper()
+                try:
+                    if idx > 0 and len(series_ids) > 3:
+                        time.sleep(0.35)
                     resp = client.get(FRED_CSV_URL, params={"id": clean_sid})
-                if resp.status_code != 200 or "," not in resp.text:
-                    errors[clean_sid] = f"HTTP {resp.status_code}"
-                    continue
-                raw = pd.read_csv(io.StringIO(resp.text))
-                if raw.shape[1] < 2:
-                    errors[clean_sid] = "invalid_csv_columns"
-                    continue
-                df = pd.DataFrame(
-                    {
-                        "date": pd.to_datetime(raw.iloc[:, 0], errors="coerce").dt.date,
-                        "value": pd.to_numeric(raw.iloc[:, 1], errors="coerce"),
+                    if resp.status_code != 200 or "," not in resp.text:
+                        errors[clean_sid] = f"HTTP {resp.status_code}"
+                        continue
+                    raw = pd.read_csv(io.StringIO(resp.text))
+                    if raw.shape[1] < 2:
+                        errors[clean_sid] = "invalid_csv_columns"
+                        continue
+                    df = pd.DataFrame(
+                        {
+                            "date": pd.to_datetime(raw.iloc[:, 0], errors="coerce").dt.date,
+                            "value": pd.to_numeric(raw.iloc[:, 1], errors="coerce"),
+                        }
+                    ).dropna(subset=["date", "value"])
+                    df = df.sort_values("date").drop_duplicates(subset=["date"], keep="last").reset_index(drop=True)
+                    if max_rows > 0 and len(df) > max_rows:
+                        df = df.iloc[-max_rows:].reset_index(drop=True)
+                    if df.empty:
+                        errors[clean_sid] = "empty_series"
+                        continue
+                    target = ref_dir / f"{clean_sid}.csv"
+                    _atomic_write_csv(target, df)
+                    synced[clean_sid] = {
+                        "rows": len(df),
+                        "last_date": str(df["date"].iloc[-1]),
+                        "latest_value": float(df["value"].iloc[-1]),
                     }
-                ).dropna(subset=["date", "value"])
-                df = df.sort_values("date").drop_duplicates(subset=["date"], keep="last").reset_index(drop=True)
-                if max_rows > 0 and len(df) > max_rows:
-                    df = df.iloc[-max_rows:].reset_index(drop=True)
-                if df.empty:
-                    errors[clean_sid] = "empty_series"
-                    continue
-                target = ref_dir / f"{clean_sid}.csv"
-                _atomic_write_csv(target, df)
-                synced[clean_sid] = {
-                    "rows": len(df),
-                    "last_date": str(df["date"].iloc[-1]),
-                    "latest_value": float(df["value"].iloc[-1]),
-                }
-            except Exception as exc:
-                logger.warning("FRED sync failed for %s: %s", clean_sid, exc)
-                errors[clean_sid] = str(exc)
+                except Exception as exc:
+                    logger.warning("FRED sync failed for %s: %s", clean_sid, exc)
+                    errors[clean_sid] = str(exc)
 
         ok = len(synced) > 0
         self._last_sync_ok = ok
