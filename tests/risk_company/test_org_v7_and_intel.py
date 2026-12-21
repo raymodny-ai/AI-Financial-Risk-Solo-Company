@@ -571,4 +571,155 @@ def test_google_trends_adapter_fixes_all_7_bugs_and_integrates_mcp_secretary(tmp
         fastapi_app.dependency_overrides.clear()
 
 
+def test_daily_macro_brief_adapter_compact_slicing_fred_mirror_mcp_and_secretary(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.core.config import settings
+    from app.models.database import Base, get_db
+    from app.risk_company.agents.secretary import build_executive_briefing
+    from app.risk_company.data_providers.adapters.daily_macro_brief import DailyMacroBriefAdapter
+    from app.risk_company.data_providers.adapters.fred_macro import _FRED_HEADERS
+    from app.risk_company.llm.router import LLMRouter
+    from app.risk_company.orchestrator.runner import RiskWorkflowRunner
+    from main import app as fastapi_app
+
+    # 1. Verify FRED anti-bot fix: no browser User-Agent in _FRED_HEADERS
+    assert "User-Agent" not in _FRED_HEADERS
+
+    feeds = tmp_path / "feeds"
+    adapter = DailyMacroBriefAdapter(feeds_dir=feeds)
+    adapter.raw_dir.mkdir(parents=True, exist_ok=True)
+
+    # 2. Seed sample FRED .txt files and verify atomic mirror into reference/{SID}.csv
+    (adapter.raw_dir / "fred_DFII10.txt").write_text(
+        "observation_date,DFII10\n2026-12-17,2.71\n2026-12-18,.\n2026-12-21,2.68\n",
+        encoding="utf-8",
+    )
+    (adapter.raw_dir / "fred_SOFR.txt").write_text(
+        "observation_date,SOFR\n2026-12-18,4.35\n2026-12-21,4.39\n",
+        encoding="utf-8",
+    )
+    mirror_res = adapter.mirror_fred_to_reference()
+    assert mirror_res["mirrored_count"] == 2
+    assert (feeds / "reference" / "DFII10.csv").exists()
+    df_dfii = pd.read_csv(feeds / "reference" / "DFII10.csv")
+    assert list(df_dfii.columns) == ["date", "value"]
+    assert float(df_dfii["value"].iloc[-1]) == 2.68
+
+    # 3. Seed realistic brief_data.json (including 200-point profile arrays to verify stripping!) + calendar_digest.md
+    sample_brief = {
+        "generated": "2026-12-21T10:05:00",
+        "as_of_session": "2026-12-18",
+        "session_status": "normal",
+        "run_date_ny": "2026-12-21",
+        "prices": {
+            "NDX": {"close": 21500.0, "date": "2026-12-18", "stale": False, "chg1": -0.8, "chg5": 1.1, "chg20": 2.4, "dd_from_hi_52w": -3.2, "rv20": 18.5, "last10": [["2026-12-18", -0.8]] * 10},
+            "GLD": {"close": 335.5, "date": "2026-12-18", "stale": False, "chg1": 0.6, "chg5": -1.2, "chg20": -2.5, "dd_from_hi_52w": -5.1, "rv20": 21.0, "last10": [["2026-12-18", 0.6]] * 10},
+        },
+        "cross": {"QQQ_GLD_20d": 0.52, "QQQ_GLD_60d": 0.31},
+        "rates": {
+            "SOFR": 4.39, "SOFR_date": "2026-12-18", "IORB": 4.35, "spread_bp": 4,
+            "spread_series": [["2026-12-18", 4]] * 45,
+            "run_days": 5, "longest_run_days": 9,
+            "WALCL_T": 6.81, "WALCL_chg_4w_B": -35.0,
+            "WRESBAL_T": 2.95, "WRESBAL_chg_4w_B": -82.5,
+            "TGA_T": 0.88, "TGA_chg_4w_B": 65.0,
+            "DFII10": 2.68, "DGS10": 4.65, "DGS2": 4.32, "T10Y2Y": 0.33, "T10YIE": 1.97,
+            "HY_OAS": 3.12, "HY_pct_rank_52w": 22.0,
+        },
+        "gamma": {
+            "GLD": {
+                "spot": 335.5, "chain_ts": "2026-12-18 16:15:00", "used": 1200, "chain_total": 1800,
+                "net_bs": -420_000_000.0, "calls_bs": 600_000_000.0, "puts_bs": -1_020_000_000.0, "net_cboe": -410_000_000.0,
+                "flips": [[339.0, "neg->pos"]],
+                "put_walls": [[330.0, -350_000_000.0], [325.0, -220_000_000.0]],
+                "call_walls": [[345.0, 290_000_000.0]],
+                "per_expiry": [["2026-12-24", -180_000_000.0]],
+                "profile": [[300.0 + i, float(i)] for i in range(200)],
+            },
+            "NDX": {
+                "spot": 21500.0, "chain_ts": "2026-12-18 16:15:00", "used": 2500, "chain_total": 4000,
+                "net_bs": -1_500_000_000.0, "calls_bs": 1_000_000_000.0, "puts_bs": -2_500_000_000.0, "net_cboe": -1_480_000_000.0,
+                "flips": [[21800.0, "neg->pos"]], "put_walls": [[21000.0, -900_000_000.0]], "call_walls": [[22000.0, 700_000_000.0]], "per_expiry": [["2026-12-24", -600_000_000.0]],
+                "profile": [[20000.0 + i * 10, float(i)] for i in range(200)],
+            },
+            "QQQ": {
+                "spot": 522.0, "chain_ts": "2026-12-18 16:15:00", "used": 2200, "chain_total": 3500,
+                "net_bs": -1_100_000_000.0, "calls_bs": 900_000_000.0, "puts_bs": -2_000_000_000.0, "net_cboe": -1_050_000_000.0,
+                "flips": [[530.0, "neg->pos"]], "put_walls": [[510.0, -600_000_000.0]], "call_walls": [[535.0, 500_000_000.0]], "per_expiry": [["2026-12-24", -450_000_000.0]],
+                "profile": [[480.0 + i, float(i)] for i in range(200)],
+            },
+        },
+        "combined": {"ratio": 41.188, "net": -2_600_000_000.0, "flip_qqq": [530.2], "flip_ndx": [21838]},
+    }
+    (adapter.raw_dir / "brief_data.json").write_text(json.dumps(sample_brief), encoding="utf-8")
+    (adapter.raw_dir / "calendar_digest.md").write_text(
+        "# 美国宏观数据与财政日历汇总\n\n## 一、FRED 官方一手宏观基准表\n| 通胀 | `CPIAUCSL` | +3.7% |\n\n## 三、未来 10 个交易日美国宏观事件与财政部拍卖/交割窗口\n| 公布日 | 重要度 | 指标原名 | 预期 | 前值 | 说明 |\n| :--- | :--- | :--- | :--- | :--- | :--- |\n| 2026-12-22 | medium | 5-Year TIPS Auction | - | 2.367% | 5年期TIPS拍卖 |\n| 2026-12-23 | high | Core PCE Price Index YoY | 3.3% | 3.3% | 核心PCE同比 |\n",
+        encoding="utf-8",
+    )
+
+    # 4. Verify role-scoped compact slicing & zero profile/spread_series bloat
+    liq = adapter.get_compact_summary(scope="liquidity")
+    assert liq["ok"] is True
+    assert "rates" in liq and "gamma" not in liq and "calendar" not in liq
+    assert "spread_series" not in liq["rates"]
+    assert "last10" not in liq["benchmark_prices"]["GLD"]
+    assert any("SOFR-IORB" in s for s in liq["risk_signals"])
+
+    gam = adapter.get_compact_summary(scope="gamma")
+    assert gam["ok"] is True
+    assert "gamma" in gam and "rates" not in gam
+    assert "profile" not in gam["gamma"]["GLD"]
+    assert gam["gamma"]["GLD"]["net_bs_B"] == -0.42
+    assert gam["combined_ndx_qqq"]["net_B"] == -2.6
+
+    cal = adapter.get_compact_summary(scope="calendar")
+    assert cal["ok"] is True
+    assert "Core PCE" in cal["calendar"]["upcoming_10d_markdown"]
+    assert "5-Year TIPS Auction" in cal["calendar"]["upcoming_10d_markdown"]
+
+    # 5. Verify MCP #19 tool call + Secretary daily_macro_brief_snapshot
+    db_path = tmp_path / "dmb_mcp.db"
+    engine = create_engine(f"sqlite:///{db_path}", connect_args={"check_same_thread": False})
+    import app.risk_company.models  # noqa: F401
+    Base.metadata.create_all(bind=engine)
+    SessionLocal = sessionmaker(bind=engine)
+
+    def _override_db():
+        db = SessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    monkeypatch.setattr(settings, "mcp_allow_lan_no_auth", True)
+    monkeypatch.setattr(settings, "user_feeds_dir", str(feeds))
+    fastapi_app.dependency_overrides[get_db] = _override_db
+    fastapi_app.state.risk_runner = RiskWorkflowRunner(SessionLocal, feeds, LLMRouter(provider="none"))
+    try:
+        client = TestClient(fastapi_app)
+        r = client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "risk_get_daily_macro_brief", "arguments": {"scope": "gamma", "refresh": False}},
+            },
+        )
+        assert r.status_code == 200
+        payload = json.loads(r.json()["result"]["content"][0]["text"])
+        assert payload["ok"] is True
+        assert payload["gamma"]["GLD"]["net_bs_B"] == -0.42
+
+        with SessionLocal() as db:
+            brief = build_executive_briefing(db)
+            assert brief["daily_macro_brief_snapshot"]["sofr_iorb_spread_bp"] == 4
+            assert brief["daily_macro_brief_snapshot"]["gld_net_gamma_B"] == -0.42
+            assert "SOFR-IORB" in brief["summary_markdown"]
+    finally:
+        fastapi_app.dependency_overrides.clear()
+
+
+
 

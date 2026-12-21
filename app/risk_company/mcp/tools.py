@@ -1,4 +1,4 @@
-"""18 deterministic MCP tools exposing the Solo AI Risk Desk v7.0 kernel to Qoder CN & MCP clients."""
+"""19 deterministic MCP tools exposing the Solo AI Risk Desk v7.0 kernel to Qoder CN & MCP clients."""
 from __future__ import annotations
 
 import asyncio
@@ -19,6 +19,7 @@ from app.risk_company.agents.registry import (
 from app.risk_company.agents.risk_compliance import verify_provenance
 from app.risk_company.agents.schemas import ClaimRef
 from app.risk_company.agents.secretary import build_executive_briefing
+from app.risk_company.data_providers.adapters.daily_macro_brief import DailyMacroBriefAdapter
 from app.risk_company.data_providers.adapters.google_trends import GoogleTrendsFinanceAdapter
 from app.risk_company.data_providers.adapters.mirofish import MIROFISH_ADAPTER
 from app.risk_company.data_providers.adapters.multi_resonance import MULTI_RESONANCE_ADAPTER
@@ -298,6 +299,26 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "query": {"type": "string", "default": "", "description": "可选过滤关键词或标的代码（如 NVDA、gold、oil、fed）"},
                 "refresh": {"type": "boolean", "default": False, "description": "是否强制联网重新抓取最新 Google Trends RSS"},
                 "limit": {"type": "integer", "default": 10, "minimum": 1, "maximum": 30},
+            },
+        },
+    },
+    {
+        "name": "risk_get_daily_macro_brief",
+        "description": "（按角色切片隔离）获取美股盘后跨资产、美元货币市场流动性(SOFR-IORB/美联储准备金/TGA/HY OAS)、3 条 CBOE 延迟期权链做市商 Gamma(_NDX/QQQ/GLD 含真实黄金 Gamma 翻转位与墙位)、以及未来 10 交易日美国宏观与财政部 TreasuryDirect 拍卖交割日历。已剥离 15MB 原始期权链与冗余曲线，安全防上下文爆炸。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "scope": {
+                    "type": "string",
+                    "enum": ["all", "liquidity", "gamma", "calendar"],
+                    "default": "all",
+                    "description": "角色切片：liquidity(宏观/贵金属岗用 SOFR-IORB/准备金/HY OAS)、gamma(微结构/贵金属岗用 NDX/QQQ/GLD 期权墙与翻转位)、calendar(宏观/秘书用未来10日宏观+财政部拍卖日历)、all(全量紧凑版)",
+                },
+                "refresh": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "是否立即联网重跑确定性拉取与计算（CBOE+39条FRED+TreasuryDirect，耗时约10-25秒，同时自动镜像刷新 user_feeds/reference/ 下的 FRED 序列）",
+                },
             },
         },
     },
@@ -981,6 +1002,23 @@ def _tool_get_google_trends_finance(args: Dict[str, Any], db: Session, runner: A
     }
 
 
+def _tool_get_daily_macro_brief(args: Dict[str, Any], db: Session, runner: Any) -> Dict[str, Any]:
+    adapter = DailyMacroBriefAdapter(feeds_dir=_get_feeds_dir(runner))
+    scope = str(args.get("scope") or "all").strip().lower()
+    refresh = bool(args.get("refresh", False))
+    sync_meta = None
+    if refresh or not (adapter.raw_dir / "brief_data.json").exists():
+        sync_meta = adapter.sync_now()
+    summary = adapter.get_compact_summary(scope=scope)
+    if sync_meta is not None:
+        summary["sync_meta"] = {
+            "ok": sync_meta.get("ok"),
+            "fred_mirrored_count": sync_meta.get("fred_mirrored_count", 0),
+            "error": sync_meta.get("error"),
+        }
+    return summary
+
+
 _HANDLERS = {
     "risk_get_briefing": _tool_get_briefing,
     "risk_manage_watchlist": _tool_manage_watchlist,
@@ -1000,11 +1038,12 @@ _HANDLERS = {
     "risk_mirofish_poll_report": _tool_mirofish_poll_report,
     "risk_sync_pm_intel_feeds": _tool_sync_pm_intel_feeds,
     "risk_get_google_trends_finance": _tool_get_google_trends_finance,
+    "risk_get_daily_macro_brief": _tool_get_daily_macro_brief,
 }
 
 
 def dispatch_tool_call(name: str, arguments: Dict[str, Any], db: Session, runner: Any = None) -> Dict[str, Any]:
-    """Execute one of the 18 deterministic MCP tools and return a JSON-serializable dict."""
+    """Execute one of the 19 deterministic MCP tools and return a JSON-serializable dict."""
     handler = _HANDLERS.get(name)
     if handler is None:
         raise KeyError(f"Unknown MCP tool: {name}")

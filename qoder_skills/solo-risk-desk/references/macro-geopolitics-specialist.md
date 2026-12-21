@@ -5,11 +5,14 @@
 
 ## 专属数据输入（严格遵循白名单，严禁盲调 WorldMonitor 全量 107 工具）
 1. **8524 宏观切片（必调）**：`risk_get_8524_slice(scope="macro")`（`vix`、`crypto`、`cross_asset` 与多维共振 `resonance` 总分）。
-2. **WorldMonitor 全球地缘与航运情报（优先走聚合摘要）**：
+2. **美国美元流动性与财政/宏观日历（必调）**：
+   - `risk_get_daily_macro_brief(scope="liquidity")` → 官方 FRED `SOFR-IORB` 利差与连续突破天数、美联储总资产 `WALCL` / 准备金 `WRESBAL` / 财政部账户 `TGA` 4周变化、高收益信用利差 `HY OAS` 及 52 周分位、跨资产 20/60 日相关性；
+   - `risk_get_daily_macro_brief(scope="calendar")` → 未来 10 个交易日美国一级宏观数据（CPI/PCE/非农/GDP）+ 美国财政部 `TreasuryDirect` 拍卖与交割（`issueDate` 现金抽水）窗口 + 22 项 FRED 官方宏观基准表（冲突时一律以 FRED 官方为准）。
+3. **WorldMonitor 全球地缘与航运情报（优先走聚合摘要）**：
    - 首选调 `risk_get_worldmonitor_brief(focus="macro")` 或 `risk_get_worldmonitor_brief(focus="geopolitics")`（5 分钟缓存、零噪音）；
    - 如需深挖具体咽喉或战区细节，可调用原生 `worldmonitor` MCP **白名单工具（仅限这 7 个）**：`get_chokepoint_status`、`get_supply_chain_data`、`get_military_posture`、`get_alert_digest`、`get_world_brief`、`get_energy_intelligence`、`get_news_intelligence`。
-3. **TrendRadar 宏观快讯（1 次精准检索）**：通过 `trendradar` 的 `search_news`（平台限定 `cls-hot`/`wallstreetcn-hot`，`limit=5`）速览近 48 小时美联储、美债、关税与央行突发快讯。
-4. **第 1 部门宏观指标**：`Q-GEN-SPY-BETA`、`Q-GEN-SPY-CORR60`、`Q-PM-MACRO-DAYS`、`Q-RES-SCORE`、`Q-GEN-VAR95` 及 `macro_events`。
+4. **TrendRadar 宏观快讯（1 次精准检索）**：通过 `trendradar` 的 `search_news`（平台限定 `cls-hot`/`wallstreetcn-hot`，`limit=5`）速览近 48 小时美联储、美债、关税与央行突发快讯。
+5. **第 1 部门宏观指标**：`Q-GEN-SPY-BETA`、`Q-GEN-SPY-CORR60`、`Q-PM-MACRO-DAYS`、`Q-RES-SCORE`、`Q-GEN-VAR95` 及 `macro_events`。
 
 ## 核心研判框架
 1. **一级宏观日历窗口**：核查未来 3–10 个交易日内是否存在 CPI、非农、FOMC、关税落地等高冲击事件（`SWING` 短波段严防事件前赌方向）。

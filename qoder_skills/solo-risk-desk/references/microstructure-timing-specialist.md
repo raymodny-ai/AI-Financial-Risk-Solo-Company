@@ -4,8 +4,9 @@
 统一合并原「均线趋势 + 8524 暗盘 DIX + 做市商期权 GEX 墙 + VIX 尾部倒挂」，唯一核心使命是回答创始人：**「现在这个价位能不能买、关键支撑/阻力墙在哪、硬止损位放哪、有没有盘中加速踩踏尾险」**。
 
 ## 专属数据输入（一次取齐微结构全栈）
-1. **强制必调**：`risk_get_8524_slice(scope="microstructure", symbol=<标的>)` → 一次性获取 `gex`（含单标的或全市场 Call/Put Wall、Gamma Flip）+ `vix`（现货 VIX 与期限结构倒挂）+ `darkpool`（DIX 机构暗盘净买盘）。
-2. **第 1 部门技术与尾部量化指标**：`Q-TECH-MA20-DEV`、`Q-TECH-MA60-DEV`、`Q-TECH-MA200-DEV`、`Q-GEN-VOL20`、`Q-GEN-Z60`、`Q-GEN-VAR95`、`Q-GEN-ES95`、`Q-GEN-CURDD`。
+1. **强制必调（8524 微结构全栈）**：`risk_get_8524_slice(scope="microstructure", symbol=<标的>)` → 一次性获取 `gex`（含单标的或全市场 Call/Put Wall、Gamma Flip）+ `vix`（现货 VIX 与期限结构倒挂）+ `darkpool`（DIX 机构暗盘净买盘）。
+2. **强制必调（CBOE 真实期权链 Gamma 交叉验证）**：`risk_get_daily_macro_brief(scope="gamma")` → 获取 CBOE 延迟期权链真实自算的 `_NDX`、`QQQ`、`GLD` 净做市商 `$Gamma`（BS 与 CBOE 双口径）、精确 Gamma 翻转位（`flips`）、前 4 大 Put/Call 墙与关键到期日贡献（如四巫日集中到期），与 8524 互相印证。
+3. **第 1 部门技术与尾部量化指标**：`Q-TECH-MA20-DEV`、`Q-TECH-MA60-DEV`、`Q-TECH-MA200-DEV`、`Q-GEN-VOL20`、`Q-GEN-Z60`、`Q-GEN-VAR95`、`Q-GEN-ES95`、`Q-GEN-CURDD`。
 
 ## 四维择时与尾险研判框架
 1. **均线乖离与趋势位置**：

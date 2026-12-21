@@ -5,6 +5,8 @@ import io
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
+import shutil
+import subprocess
 import time
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -17,11 +19,9 @@ from app.risk_company.data_providers.provider import _atomic_write_csv
 
 logger = logging.getLogger(__name__)
 
+# Note: FRED fredgraph.csv blocks/hangs when a Chrome/browser User-Agent is sent.
+# Keeping headers minimal (no browser User-Agent) matches curl/urllib behavior and avoids HTTP 403.
 _FRED_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    ),
     "Accept": "text/csv,text/plain,*/*",
 }
 
@@ -77,6 +77,35 @@ class FredMacroAdapter(ExternalFeedAdapter):
     def is_enabled(self) -> bool:
         return bool(getattr(settings, "enable_fred_macro_adapter", True))
 
+    def _download_csv_text(self, client: httpx.Client, clean_sid: str, cosd: str = "2023-01-01") -> tuple[Optional[str], Optional[str]]:
+        """Download FRED CSV without a browser UA, falling back to curl if available."""
+        params = {"id": clean_sid, "cosd": cosd}
+        last_err: Optional[str] = None
+        try:
+            resp = client.get(FRED_CSV_URL, params=params)
+            if resp.status_code == 200 and "," in resp.text and not resp.text.lstrip().startswith("<"):
+                return resp.text, None
+            last_err = f"HTTP {resp.status_code}"
+        except Exception as exc:
+            last_err = str(exc)
+
+        curl_bin = shutil.which("curl")
+        if curl_bin:
+            try:
+                url = f"{FRED_CSV_URL}?id={clean_sid}&cosd={cosd}"
+                proc = subprocess.run(
+                    [curl_bin, "-fsSL", "--max-time", str(int(max(10, self.timeout_seconds))), url],
+                    capture_output=True,
+                    text=True,
+                    timeout=max(12.0, self.timeout_seconds + 3.0),
+                )
+                if proc.returncode == 0 and "," in proc.stdout and not proc.stdout.lstrip().startswith("<"):
+                    return proc.stdout, None
+                last_err = f"curl rc={proc.returncode}"
+            except Exception as exc:
+                last_err = f"curl:{exc}"
+        return None, last_err or "unknown_error"
+
     def sync_series(self, series_ids: Sequence[str] = DEFAULT_FRED_SERIES, max_rows: int = 600) -> Dict[str, Any]:
         """Download FRED CSV series and atomically persist as user_feeds/reference/{SERIES}.csv."""
         synced: Dict[str, Any] = {}
@@ -89,12 +118,12 @@ class FredMacroAdapter(ExternalFeedAdapter):
                 clean_sid = str(sid).strip().upper()
                 try:
                     if idx > 0 and len(series_ids) > 3:
-                        time.sleep(0.35)
-                    resp = client.get(FRED_CSV_URL, params={"id": clean_sid})
-                    if resp.status_code != 200 or "," not in resp.text:
-                        errors[clean_sid] = f"HTTP {resp.status_code}"
+                        time.sleep(0.25)
+                    csv_text, dl_err = self._download_csv_text(client, clean_sid)
+                    if csv_text is None:
+                        errors[clean_sid] = dl_err or "download_failed"
                         continue
-                    raw = pd.read_csv(io.StringIO(resp.text))
+                    raw = pd.read_csv(io.StringIO(csv_text))
                     if raw.shape[1] < 2:
                         errors[clean_sid] = "invalid_csv_columns"
                         continue

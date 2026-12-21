@@ -14,7 +14,10 @@
    - 真盎司金银比、矿业杠杆与 CFTC 筹码：`Q-PM-GSR`（真盎司比 `XAUUSD/XAGUSD` ~80–90）、`Q-PM-GSR-Z60`、`Q-PM-GSR-PCTILE`、`Q-PM-VOL-RATIO-GLD`、`Q-PM-GDX-GLD-RATIO`、`Q-PM-GDX-REL-20D`、`Q-PM-COT-PCTILE`（官方 CFTC 3Y 分位）、`Q-PM-COT-NET-LONG`、`Q-PM-VOL-SPIKE`、`Q-PM-PREM`
    - 国内上金所与基本面底仓：`Q-PM-SGE-AU9999`、`Q-PM-SGE-PREM-PCT`（实时境内外溢价率%）、`Q-PM-CN-CSI300-CORR60`（内盘黄金与沪深300 60日联动）、`Q-PM-CB-BUYING-YTD`（全球央行净购金吨数）、`Q-PM-AISC-BENCHMARK`、`Q-PM-AISC-MARGIN-PCT`（金矿行业盈利安全垫%）
 3. **8524 专属切片**：仅限 `risk_get_8524_slice(scope="pm_haven")`（跨资产避险与共振）。
-4. **WorldMonitor 白名单（按需核验大宗与航运能源冲击）**：仅限 `risk_get_worldmonitor_brief(focus="commodities")` 或原生 WorldMonitor 工具 `get_market_data` / `get_chokepoint_status`（严禁调用其余无关工具）。
+4. **CBOE GLD 真实期权链 Gamma & 美元货币市场流动性（必调）**：
+   - `risk_get_daily_macro_brief(scope="gamma")` → 获取 `GLD` 做市商净 `$Gamma`、精确 Gamma Flip 翻转位与前 4 大 Put/Call 墙（判断黄金盘中是被做市商高抛低吸压制还是处于负 Gamma 踩踏放大区）；
+   - `risk_get_daily_macro_brief(scope="liquidity")` → 交叉核查 `SOFR-IORB` 利差、准备金/TGA 边际抽水与 `QQQ-GLD` 20 日流动性强平相关性。
+5. **WorldMonitor 白名单（按需核验大宗与航运能源冲击）**：仅限 `risk_get_worldmonitor_brief(focus="commodities")` 或原生 WorldMonitor 工具 `get_market_data` / `get_chokepoint_status`（严禁调用其余无关工具）。
 
 ## 五维核心研判框架（2021–2026 实证纪律）
 

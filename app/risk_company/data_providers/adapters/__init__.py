@@ -1,5 +1,6 @@
-"""Pluggable ExternalFeedAdapter registry and built-in adapters (8524, FRED, PM Intel, Google Trends, WorldMonitor, MiroFish)."""
+"""Pluggable ExternalFeedAdapter registry and built-in adapters (8524, FRED, PM Intel, Google Trends, Daily Macro Brief, WorldMonitor, MiroFish)."""
 from app.risk_company.data_providers.adapters.base import ADAPTER_REGISTRY, ExternalFeedAdapter
+from app.risk_company.data_providers.adapters.daily_macro_brief import DailyMacroBriefAdapter
 from app.risk_company.data_providers.adapters.fred_macro import FredMacroAdapter
 from app.risk_company.data_providers.adapters.google_trends import GoogleTrendsFinanceAdapter
 from app.risk_company.data_providers.adapters.mirofish import MiroFishAdapter
@@ -14,6 +15,7 @@ __all__ = [
     "FredMacroAdapter",
     "PmIntelFeedsAdapter",
     "GoogleTrendsFinanceAdapter",
+    "DailyMacroBriefAdapter",
     "WorldMonitorAdapter",
     "MiroFishAdapter",
 ]

@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.risk_company.data_providers.adapters.daily_macro_brief import DailyMacroBriefAdapter
 from app.risk_company.data_providers.adapters.google_trends import GoogleTrendsFinanceAdapter
 from app.risk_company.data_providers.adapters.pm_intel_feeds import PmIntelFeedsAdapter
 from app.risk_company.data_providers.provider import UserFeedDataProvider
@@ -260,6 +261,36 @@ def _build_google_trends_snapshot(feeds_dir: Optional[str | Path] = None) -> Dic
     }
 
 
+def _build_daily_macro_brief_snapshot(feeds_dir: Optional[str | Path] = None) -> Dict[str, Any]:
+    """Load compact US post-session liquidity + CBOE NDX/QQQ/GLD gamma snapshot for Secretary briefings."""
+    adapter = DailyMacroBriefAdapter(feeds_dir=feeds_dir)
+    summary = adapter.get_compact_summary(scope="all", max_calendar_chars=1200)
+    if not summary or not summary.get("ok"):
+        return {}
+    rates = summary.get("rates") or {}
+    gamma = summary.get("gamma") or {}
+    return {
+        "as_of_session": summary.get("as_of_session"),
+        "session_status": summary.get("session_status"),
+        "sofr": rates.get("SOFR"),
+        "iorb": rates.get("IORB"),
+        "sofr_iorb_spread_bp": rates.get("spread_bp"),
+        "sofr_iorb_run_days": rates.get("run_days"),
+        "wresbal_T": rates.get("WRESBAL_T"),
+        "wresbal_chg_4w_B": rates.get("WRESBAL_chg_4w_B"),
+        "tga_T": rates.get("TGA_T"),
+        "tga_chg_4w_B": rates.get("TGA_chg_4w_B"),
+        "dfii10": rates.get("DFII10"),
+        "hy_oas": rates.get("HY_OAS"),
+        "hy_pct_rank_52w": rates.get("HY_pct_rank_52w"),
+        "gld_net_gamma_B": (gamma.get("GLD") or {}).get("net_bs_B"),
+        "gld_flips": [f.get("level") for f in ((gamma.get("GLD") or {}).get("flips") or []) if f.get("level") is not None],
+        "ndx_qqq_combined_gamma_B": (summary.get("combined_ndx_qqq") or {}).get("net_B"),
+        "qqq_gld_corr_20d": (summary.get("cross_correlations") or {}).get("QQQ_GLD_20d"),
+        "risk_signals": summary.get("risk_signals") or [],
+    }
+
+
 def build_executive_briefing(db: Session) -> Dict[str, Any]:
     """Assemble zero-token structured executive briefing for Web Secretary Office and IM push."""
     pending_cards = (
@@ -379,6 +410,26 @@ def build_executive_briefing(db: Session) -> Dict[str, Any]:
             hl = f" — {it['top_headline'][:70]}" if it.get("top_headline") else ""
             lines.append(f"- `{it['keyword']}` ({it['geo']} · {it['traffic_raw']}){wl}{hl}")
 
+    macro_brief = _build_daily_macro_brief_snapshot()
+    if macro_brief:
+        mbits = []
+        if macro_brief.get("sofr_iorb_spread_bp") is not None:
+            mbits.append(f"SOFR-IORB `{int(macro_brief['sofr_iorb_spread_bp']):+d}bp` (连{macro_brief.get('sofr_iorb_run_days', 0)}日)")
+        if macro_brief.get("wresbal_T") is not None:
+            mbits.append(f"准备金 `{macro_brief['wresbal_T']:.2f}T`")
+        if macro_brief.get("hy_oas") is not None:
+            mbits.append(f"HY OAS `{macro_brief['hy_oas']:.2f}%` (52w `{macro_brief.get('hy_pct_rank_52w', '--')}%`)")
+        if macro_brief.get("gld_net_gamma_B") is not None:
+            mbits.append(f"GLD Gamma `{macro_brief['gld_net_gamma_B']:+.2f}B`")
+        if macro_brief.get("ndx_qqq_combined_gamma_B") is not None:
+            mbits.append(f"NDX+QQQ Gamma `{macro_brief['ndx_qqq_combined_gamma_B']:+.2f}B`")
+        if mbits:
+            lines.append(
+                f"\n**🏦 美股盘后美元流动性与 CBOE 期权 Gamma（as-of {macro_brief.get('as_of_session')}）：**\n- " + " · ".join(mbits)
+            )
+        for sig in (macro_brief.get("risk_signals") or [])[:3]:
+            lines.append(f"- 🧭 {sig}")
+
     return {
         "counts": {
             "awaiting_dispatch": len(awaiting_list),
@@ -394,6 +445,7 @@ def build_executive_briefing(db: Session) -> Dict[str, Any]:
         "radar_alerts": radar_alerts,
         "pm_intel_snapshot": pm_intel,
         "google_trends_snapshot": gt_snap,
+        "daily_macro_brief_snapshot": macro_brief,
         "recent_lessons": [
             {"symbol": ls.symbol, "lesson_type": ls.lesson_type, "lesson_text": ls.lesson_text}
             for ls in recent_lessons
@@ -576,6 +628,35 @@ async def handle_secretary_chat(
             reply_parts.append("\n".join(gt_lines))
         else:
             reply_parts.append(f"⚠️ 全球 Google Trends 抓取暂时失败（{gt_res.get('error')}），已安全保留上次缓存。")
+
+    # 2a-macro. Secretary default ownership: US Daily Market & Macro Liquidity Brief refresh
+    if any(k in low for k in ("每日简报", "流动性简报", "市场复盘", "cboe gamma", "sofr", "财政日历", "宏观日历")):
+        feeds_dir = getattr(runner, "feeds_dir", None) or settings.user_feeds_dir
+        mb_adapter = DailyMacroBriefAdapter(feeds_dir=feeds_dir)
+        force_mb = any(k in clean_msg for k in ("刷新", "更新", "同步", "重跑")) or not (mb_adapter.raw_dir / "brief_data.json").exists()
+        if force_mb:
+            mb_sync = await asyncio.to_thread(mb_adapter.sync_now)
+            actions.append(
+                {
+                    "tool": "daily_macro_brief",
+                    "status": "ok" if mb_sync.get("ok") else "partial",
+                    "detail": f"as_of={mb_sync.get('as_of_session')}, fred_mirrored={mb_sync.get('fred_mirrored_count', 0)}",
+                }
+            )
+        mb_snap = _build_daily_macro_brief_snapshot(feeds_dir)
+        if mb_snap:
+            mb_lines = [
+                f"🏦 **首席执行秘书 · 美股盘后美元流动性与 CBOE Gamma 简报（as-of {mb_snap.get('as_of_session')}）**",
+                f"- **货币市场与信用**：SOFR `{mb_snap.get('sofr')}` / IORB `{mb_snap.get('iorb')}`（利差 `{mb_snap.get('sofr_iorb_spread_bp')}bp`）· 准备金 `{mb_snap.get('wresbal_T'):.2f}T` · TGA `{mb_snap.get('tga_T'):.2f}T` · HY OAS `{mb_snap.get('hy_oas')}%`（52w `{mb_snap.get('hy_pct_rank_52w')}%`）"
+                if mb_snap.get("wresbal_T") is not None and mb_snap.get("tga_T") is not None
+                else f"- **货币市场与信用**：SOFR-IORB `{mb_snap.get('sofr_iorb_spread_bp')}bp` · HY OAS `{mb_snap.get('hy_oas')}%`",
+                f"- **做市商 Gamma**：GLD `{mb_snap.get('gld_net_gamma_B')}B`（翻转位 `{mb_snap.get('gld_flips')}`）· NDX+QQQ 合并 `{mb_snap.get('ndx_qqq_combined_gamma_B')}B` · 20日 QQQ-GLD 相关性 `{mb_snap.get('qqq_gld_corr_20d')}`",
+            ]
+            for sig in (mb_snap.get("risk_signals") or [])[:4]:
+                mb_lines.append(f"- 🧭 {sig}")
+            reply_parts.append("\n".join(mb_lines))
+        else:
+            reply_parts.append("⚠️ 美股流动性与 CBOE Gamma 简报暂未生成缓存，请稍后重试刷新。")
 
     # 2b. Fetch online market data
     if any(k in clean_msg for k in ("拉取行情", "拉行情", "更新行情", "更新数据", "拉取")) and symbols:

@@ -12,6 +12,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app.core.config import settings
 from app.models.database import SessionLocal
+from app.risk_company.data_providers.adapters.daily_macro_brief import DailyMacroBriefAdapter
 from app.risk_company.data_providers.adapters.google_trends import GoogleTrendsFinanceAdapter
 from app.risk_company.data_providers.adapters.pm_intel_feeds import PmIntelFeedsAdapter
 from app.risk_company.data_providers.provider import UserFeedDataProvider
@@ -132,6 +133,20 @@ class RiskScheduler:
         except Exception as exc:
             logger.warning("Daily PM intel sync failed: %s", exc)
 
+    def _job_daily_us_macro_brief_sync(self) -> None:
+        """Zero-LLM Mon-Fri 10:00 America/New_York deterministic refresh: CBOE 3-chain gamma + 39 FRED + TreasuryDirect + Calendar."""
+        logger.info("Scheduled job: running Mon-Fri 10:00 ET US Daily Macro Brief deterministic sync...")
+        try:
+            res = DailyMacroBriefAdapter(feeds_dir=self.runner.feeds_dir).sync_now()
+            logger.info(
+                "Daily US Macro Brief sync finished: ok=%s as_of=%s fred_mirrored=%s",
+                res.get("ok"),
+                res.get("as_of_session"),
+                res.get("fred_mirrored_count"),
+            )
+        except Exception as exc:
+            logger.warning("Daily US Macro Brief sync failed: %s", exc)
+
     def reschedule_radar(self, hour: int, minute: int) -> None:
         self.radar_hour = hour
         self.radar_minute = minute
@@ -172,6 +187,12 @@ class RiskScheduler:
             self._job_daily_morning_intel_sync,
             CronTrigger(hour=8, minute=0, timezone=ZoneInfo("Asia/Shanghai")),
             id="daily_morning_intel_sync",
+            replace_existing=True,
+        )
+        self.scheduler.add_job(
+            self._job_daily_us_macro_brief_sync,
+            CronTrigger(day_of_week="mon-fri", hour=10, minute=0, timezone=ZoneInfo("America/New_York")),
+            id="daily_us_macro_brief_sync",
             replace_existing=True,
         )
         self.scheduler.start()
