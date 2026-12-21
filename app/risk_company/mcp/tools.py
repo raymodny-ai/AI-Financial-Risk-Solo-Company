@@ -1,4 +1,4 @@
-"""17 deterministic MCP tools exposing the Solo AI Risk Desk v7.0 kernel to Qoder CN & MCP clients."""
+"""18 deterministic MCP tools exposing the Solo AI Risk Desk v7.0 kernel to Qoder CN & MCP clients."""
 from __future__ import annotations
 
 import asyncio
@@ -19,6 +19,7 @@ from app.risk_company.agents.registry import (
 from app.risk_company.agents.risk_compliance import verify_provenance
 from app.risk_company.agents.schemas import ClaimRef
 from app.risk_company.agents.secretary import build_executive_briefing
+from app.risk_company.data_providers.adapters.google_trends import GoogleTrendsFinanceAdapter
 from app.risk_company.data_providers.adapters.mirofish import MIROFISH_ADAPTER
 from app.risk_company.data_providers.adapters.multi_resonance import MULTI_RESONANCE_ADAPTER
 from app.risk_company.data_providers.adapters.pm_intel_feeds import PmIntelFeedsAdapter
@@ -285,6 +286,18 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "cb_latest_quarter_tonnes": {"type": "number", "description": "可选更新：全球央行最新单季净购金吨数"},
                 "aisc_usd_oz": {"type": "number", "description": "可选更新：全球金矿全维持成本基准 AISC ($/oz)"},
                 "as_of_quarter": {"type": "string", "description": "可选更新：季报口径标签（如 2026Q4）"},
+            },
+        },
+    },
+    {
+        "name": "risk_get_google_trends_finance",
+        "description": "（专供首席执行秘书早报与第 2 部门舆情催化官调用）获取全球 11 大金融市场 Google Trends 英文财经热搜雷达（纯 httpx 零浏览器、自动联动观察池标的），支持按关键词/代码过滤或强制即时刷新。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "default": "", "description": "可选过滤关键词或标的代码（如 NVDA、gold、oil、fed）"},
+                "refresh": {"type": "boolean", "default": False, "description": "是否强制联网重新抓取最新 Google Trends RSS"},
+                "limit": {"type": "integer", "default": 10, "minimum": 1, "maximum": 30},
             },
         },
     },
@@ -927,6 +940,47 @@ def _tool_sync_pm_intel_feeds(args: Dict[str, Any], db: Session, runner: Any) ->
     )
 
 
+def _tool_get_google_trends_finance(args: Dict[str, Any], db: Session, runner: Any) -> Dict[str, Any]:
+    adapter = GoogleTrendsFinanceAdapter(feeds_dir=_get_feeds_dir(runner))
+    refresh = bool(args.get("refresh", False))
+    query = str(args.get("query") or "").strip().lower()
+    limit = max(1, min(30, int(args.get("limit") or 10)))
+
+    data = adapter.load_latest()
+    if refresh or not data.get("ok"):
+        wl_rows = db.query(WatchlistItem).filter_by(enabled=True).all()
+        wl_terms = {w.symbol: (w.display_name or w.symbol) for w in wl_rows}
+        data = adapter.sync_now(watchlist_terms=wl_terms)
+
+    items = list(data.get("items") or [])
+    if query:
+        filtered = []
+        for it in items:
+            blob = " ".join(
+                [
+                    str(it.get("keyword") or ""),
+                    " ".join(it.get("aliases") or []),
+                    " ".join(it.get("watchlist_hits") or []),
+                    " ".join(a.get("title", "") for a in (it.get("news") or [])),
+                ]
+            ).lower()
+            if query in blob:
+                filtered.append(it)
+        items = filtered
+
+    return {
+        "ok": bool(data.get("ok")),
+        "day": data.get("day"),
+        "fetched_at": data.get("fetched_at"),
+        "finance_count": data.get("finance_count", 0),
+        "watchlist_hit_count": data.get("watchlist_hit_count", 0),
+        "matched_count": len(items),
+        "report_path": data.get("report_path"),
+        "items": items[:limit],
+        "error": data.get("error"),
+    }
+
+
 _HANDLERS = {
     "risk_get_briefing": _tool_get_briefing,
     "risk_manage_watchlist": _tool_manage_watchlist,
@@ -945,11 +999,12 @@ _HANDLERS = {
     "risk_mirofish_submit_sim": _tool_mirofish_submit_sim,
     "risk_mirofish_poll_report": _tool_mirofish_poll_report,
     "risk_sync_pm_intel_feeds": _tool_sync_pm_intel_feeds,
+    "risk_get_google_trends_finance": _tool_get_google_trends_finance,
 }
 
 
 def dispatch_tool_call(name: str, arguments: Dict[str, Any], db: Session, runner: Any = None) -> Dict[str, Any]:
-    """Execute one of the 17 deterministic MCP tools and return a JSON-serializable dict."""
+    """Execute one of the 18 deterministic MCP tools and return a JSON-serializable dict."""
     handler = _HANDLERS.get(name)
     if handler is None:
         raise KeyError(f"Unknown MCP tool: {name}")

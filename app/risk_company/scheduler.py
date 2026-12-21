@@ -12,6 +12,8 @@ from sqlalchemy.orm import sessionmaker
 
 from app.core.config import settings
 from app.models.database import SessionLocal
+from app.risk_company.data_providers.adapters.google_trends import GoogleTrendsFinanceAdapter
+from app.risk_company.data_providers.adapters.pm_intel_feeds import PmIntelFeedsAdapter
 from app.risk_company.data_providers.provider import UserFeedDataProvider
 from app.risk_company.data_providers.schemas import AssetClass, HorizonTag
 from app.risk_company.models import WatchlistItem
@@ -108,6 +110,28 @@ class RiskScheduler:
             dest = backup_sqlite_db(db_file, settings.backups_dir, keep=14)
             logger.info("Scheduled SQLite backup created: %s", dest)
 
+    def _job_daily_morning_intel_sync(self) -> None:
+        """Zero-LLM 08:00 Asia/Shanghai deterministic refresh: Google Trends finance + PM full-stack intel."""
+        logger.info("Scheduled job: running 08:00 Beijing Google Trends + PM intel deterministic sync...")
+        try:
+            with self.session_factory() as db:
+                wl_rows = db.query(WatchlistItem).filter_by(enabled=True).all()
+                wl_terms = {w.symbol: (w.display_name or w.symbol) for w in wl_rows}
+            gt_res = GoogleTrendsFinanceAdapter(feeds_dir=self.runner.feeds_dir).sync_now(watchlist_terms=wl_terms)
+            logger.info(
+                "Daily Google Trends sync finished: ok=%s finance=%s watchlist_hits=%s",
+                gt_res.get("ok"),
+                gt_res.get("finance_count"),
+                gt_res.get("watchlist_hit_count"),
+            )
+        except Exception as exc:
+            logger.warning("Daily Google Trends sync failed: %s", exc)
+        try:
+            pm_res = PmIntelFeedsAdapter(feeds_dir=self.runner.feeds_dir).sync_now()
+            logger.info("Daily PM intel sync finished: ok=%s", pm_res.get("ok"))
+        except Exception as exc:
+            logger.warning("Daily PM intel sync failed: %s", exc)
+
     def reschedule_radar(self, hour: int, minute: int) -> None:
         self.radar_hour = hour
         self.radar_minute = minute
@@ -142,6 +166,12 @@ class RiskScheduler:
             self._job_daily_backup,
             CronTrigger(hour=settings.backup_cron_hour, minute=0, timezone=self.tz),
             id="daily_backup",
+            replace_existing=True,
+        )
+        self.scheduler.add_job(
+            self._job_daily_morning_intel_sync,
+            CronTrigger(hour=8, minute=0, timezone=ZoneInfo("Asia/Shanghai")),
+            id="daily_morning_intel_sync",
             replace_existing=True,
         )
         self.scheduler.start()

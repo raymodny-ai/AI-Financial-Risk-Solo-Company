@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.risk_company.data_providers.adapters.google_trends import GoogleTrendsFinanceAdapter
 from app.risk_company.data_providers.adapters.pm_intel_feeds import PmIntelFeedsAdapter
 from app.risk_company.data_providers.provider import UserFeedDataProvider
 from app.risk_company.data_providers.schemas import AssetClass, HorizonTag, validate_safe_symbol
@@ -233,6 +234,32 @@ def _build_pm_intel_snapshot(feeds_dir: Optional[str | Path] = None) -> Dict[str
     return snap
 
 
+def _build_google_trends_snapshot(feeds_dir: Optional[str | Path] = None) -> Dict[str, Any]:
+    """Load compact Google Trends global finance hotspot summary for Secretary briefings."""
+    adapter = GoogleTrendsFinanceAdapter(feeds_dir=feeds_dir)
+    latest = adapter.load_latest()
+    if not latest or not latest.get("ok"):
+        return {}
+    items = latest.get("items") or []
+    return {
+        "day": latest.get("day"),
+        "fetched_at": latest.get("fetched_at"),
+        "finance_count": latest.get("finance_count", 0),
+        "watchlist_hit_count": latest.get("watchlist_hit_count", 0),
+        "top_items": [
+            {
+                "keyword": it.get("keyword"),
+                "geo": it.get("geo"),
+                "traffic_raw": it.get("traffic_raw"),
+                "watchlist_hits": it.get("watchlist_hits") or [],
+                "evidence": (it.get("evidence") or [])[:2],
+                "top_headline": ((it.get("news") or [{}])[0].get("title") if it.get("news") else ""),
+            }
+            for it in items[:5]
+        ],
+    }
+
+
 def build_executive_briefing(db: Session) -> Dict[str, Any]:
     """Assemble zero-token structured executive briefing for Web Secretary Office and IM push."""
     pending_cards = (
@@ -342,6 +369,16 @@ def build_executive_briefing(db: Session) -> Dict[str, Any]:
         for ang in (pm_intel.get("new_angles") or [])[:3]:
             lines.append(f"- 💡 {ang}")
 
+    gt_snap = _build_google_trends_snapshot()
+    if gt_snap and gt_snap.get("top_items"):
+        lines.append(
+            f"\n**🔥 全球 Google Trends 财经热搜（{gt_snap.get('day')} · 命中 {gt_snap.get('finance_count', 0)} 条，观察池命中 {gt_snap.get('watchlist_hit_count', 0)} 条）：**"
+        )
+        for it in gt_snap["top_items"][:5]:
+            wl = f" 🎯[{','.join(it['watchlist_hits'])}]" if it.get("watchlist_hits") else ""
+            hl = f" — {it['top_headline'][:70]}" if it.get("top_headline") else ""
+            lines.append(f"- `{it['keyword']}` ({it['geo']} · {it['traffic_raw']}){wl}{hl}")
+
     return {
         "counts": {
             "awaiting_dispatch": len(awaiting_list),
@@ -356,6 +393,7 @@ def build_executive_briefing(db: Session) -> Dict[str, Any]:
         "pending_cards": pending_list,
         "radar_alerts": radar_alerts,
         "pm_intel_snapshot": pm_intel,
+        "google_trends_snapshot": gt_snap,
         "recent_lessons": [
             {"symbol": ls.symbol, "lesson_type": ls.lesson_type, "lesson_text": ls.lesson_text}
             for ls in recent_lessons
@@ -512,6 +550,32 @@ async def handle_secretary_chat(
                     sec_lines.append(f"{idx_a}. {ang}")
         sec_lines.append("\n**🎯 秘书建议下一步**：如需据此深度验证，可直接回复「深度体检 GLD / SLV / GDX」，我按四道验收门禁为您推进。")
         reply_parts.append("\n".join(sec_lines))
+
+    # 2a-gt. Secretary default ownership: Google Trends global finance hotspot refresh
+    if any(k in low for k in ("google trends", "谷歌热搜", "全球财经热搜", "财经热点日报", "trends")):
+        feeds_dir = getattr(runner, "feeds_dir", None) or settings.user_feeds_dir
+        wl_rows = db.query(WatchlistItem).filter_by(enabled=True).all()
+        wl_terms = {w.symbol: (w.display_name or w.symbol) for w in wl_rows}
+        gt_adapter = GoogleTrendsFinanceAdapter(feeds_dir=feeds_dir)
+        gt_res = await asyncio.to_thread(gt_adapter.sync_now, None, wl_terms)
+        actions.append(
+            {
+                "tool": "google_trends_finance",
+                "status": "ok" if gt_res.get("ok") else "error",
+                "detail": f"finance={gt_res.get('finance_count', 0)}, watchlist_hits={gt_res.get('watchlist_hit_count', 0)}",
+            }
+        )
+        if gt_res.get("ok"):
+            gt_lines = [
+                f"🔥 **首席执行秘书 · 全球 Google Trends 财经热点简报（{gt_res.get('day')}）**",
+                f"- 已扫描 {len(gt_res.get('geos_succeeded') or [])} 个核心金融市场，命中 **{gt_res.get('finance_count', 0)}** 条财经热词（观察池命中 **{gt_res.get('watchlist_hit_count', 0)}** 条）。",
+            ]
+            for idx_g, it in enumerate((gt_res.get("items") or [])[:6], 1):
+                wl = f" 🎯[{','.join(it.get('watchlist_hits') or [])}]" if it.get("watchlist_hits") else ""
+                gt_lines.append(f"{idx_g}. **{it['keyword']}** ({it['geo']} · {it['traffic_raw']}){wl} — {'；'.join((it.get('evidence') or [])[:2])}")
+            reply_parts.append("\n".join(gt_lines))
+        else:
+            reply_parts.append(f"⚠️ 全球 Google Trends 抓取暂时失败（{gt_res.get('error')}），已安全保留上次缓存。")
 
     # 2b. Fetch online market data
     if any(k in clean_msg for k in ("拉取行情", "拉行情", "更新行情", "更新数据", "拉取")) and symbols:

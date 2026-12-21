@@ -443,3 +443,132 @@ async def test_secretary_owns_pm_data_updates_and_synthesizes_new_angles(tmp_pat
         assert len(pm_snap.get("new_angles") or []) >= 2
 
 
+@respx.mock
+def test_google_trends_adapter_fixes_all_7_bugs_and_integrates_mcp_secretary(tmp_path, monkeypatch):
+    from app.risk_company.agents.secretary import build_executive_briefing
+    from app.risk_company.data_providers.adapters.google_trends import (
+        GoogleTrendsFinanceAdapter,
+        is_latin_english,
+        merge_near_duplicates,
+        TrendEntry,
+    )
+    from main import app as fastapi_app
+
+    # 1. Regression for Unicode punctuation bug: smart quotes ‘ ’ “ ” and em-dash — MUST pass!
+    assert is_latin_english("Fed’s Warsh warns on ‘higher-for-longer’ — Treasury yields jump €10B") is True
+    assert is_latin_english("日経平均株価が急落") is False
+
+    # 2. Regression for merge_near_duplicates: single word 'gold' must NOT swallow 'gold medal olympics'
+    m_res = merge_near_duplicates(
+        [
+            TrendEntry(geo="US", keyword="gold", traffic=50000, traffic_raw="50K+", pub_date=""),
+            TrendEntry(geo="US", keyword="gold price usd", traffic=20000, traffic_raw="20K+", pub_date=""),
+            TrendEntry(geo="GB", keyword="gold medal olympics", traffic=10000, traffic_raw="10K+", pub_date=""),
+        ]
+    )
+    assert len(m_res) == 2
+    assert any("gold medal olympics" == t.keyword for t in m_res)
+
+    # 3. Regression for `earnings` typo fix, headline semantics, and dynamic WatchlistItem matching
+    sample_rss = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss xmlns:ht="https://trends.google.com/trending/rss" version="2.0"><channel>
+      <item>
+        <title>NVDA earnings</title>
+        <ht:approx_traffic>200K+</ht:approx_traffic>
+        <pubDate>Mon, 21 Dec 2026 14:00:00 -0800</pubDate>
+        <ht:news_item>
+          <ht:news_item_title>Nvidia’s Q4 earnings beat — Wall Street cheers AI capex</ht:news_item_title>
+          <ht:news_item_source>CNBC</ht:news_item_source>
+          <ht:news_item_url>https://www.cnbc.com/2026/12/21/nvda-earnings.html</ht:news_item_url>
+        </ht:news_item>
+      </item>
+      <item>
+        <title>Hormuz oil shock</title>
+        <ht:approx_traffic>100K+</ht:approx_traffic>
+        <pubDate>Mon, 21 Dec 2026 15:00:00 -0800</pubDate>
+        <ht:news_item>
+          <ht:news_item_title>Brent crude oil surges past $95 on Strait of Hormuz tension</ht:news_item_title>
+          <ht:news_item_source>Reuters</ht:news_item_source>
+          <ht:news_item_url>https://www.reuters.com/world/middle-east/oil-2026/</ht:news_item_url>
+        </ht:news_item>
+      </item>
+      <item>
+        <title>lakers vs warriors</title>
+        <ht:approx_traffic>500K+</ht:approx_traffic>
+        <pubDate>Mon, 21 Dec 2026 16:00:00 -0800</pubDate>
+        <ht:news_item>
+          <ht:news_item_title>Lakers beat Warriors in overtime thriller</ht:news_item_title>
+          <ht:news_item_source>ESPN</ht:news_item_source>
+          <ht:news_item_url>https://www.espn.com/nba/story/123</ht:news_item_url>
+        </ht:news_item>
+      </item>
+    </channel></rss>"""
+
+    respx.get(url__startswith="https://trends.google.com/trending/rss").mock(
+        return_value=httpx.Response(200, text=sample_rss)
+    )
+
+    feeds = tmp_path / "feeds"
+    ensure_seed_samples(feeds)
+    adapter = GoogleTrendsFinanceAdapter(feeds_dir=feeds)
+    res = adapter.sync_now(geos=["US", "GB"], watchlist_terms={"NVDA": "NVIDIA Corporation"})
+    assert res["ok"] is True
+    assert res["finance_count"] == 2
+    assert res["watchlist_hit_count"] == 1
+    assert res["items"][0]["keyword"] == "NVDA earnings"
+    assert "NVDA" in res["items"][0]["watchlist_hits"]
+    # Smart quote + em-dash headline preserved!
+    assert "Nvidia’s Q4 earnings beat — Wall Street" in res["items"][0]["news"][0]["title"]
+
+    # 4. Verify atomic preservation when upstream fails (must NOT wipe cached snapshot!)
+    respx.get(url__startswith="https://trends.google.com/trending/rss").mock(
+        return_value=httpx.Response(503, text="Service Unavailable")
+    )
+    fail_res = adapter.sync_now(geos=["US"])
+    assert fail_res["ok"] is False
+    assert adapter.load_latest()["finance_count"] == 2
+
+    # 5. Verify MCP tool `risk_get_google_trends_finance` & Secretary briefing integration
+    db_path = tmp_path / "gt_mcp.db"
+    engine = create_engine(f"sqlite:///{db_path}", connect_args={"check_same_thread": False})
+    import app.risk_company.models  # noqa: F401
+    Base.metadata.create_all(bind=engine)
+    SessionLocal = sessionmaker(bind=engine)
+
+    def _override_db():
+        db = SessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    monkeypatch.setattr(settings, "mcp_allow_lan_no_auth", True)
+    monkeypatch.setattr(settings, "user_feeds_dir", str(feeds))
+    fastapi_app.dependency_overrides[get_db] = _override_db
+    fastapi_app.state.risk_runner = RiskWorkflowRunner(SessionLocal, feeds, LLMRouter(provider="none"))
+    try:
+        client = TestClient(fastapi_app)
+        r = client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "risk_get_google_trends_finance", "arguments": {"query": "NVDA"}},
+            },
+        )
+        assert r.status_code == 200
+        payload = json.loads(r.json()["result"]["content"][0]["text"])
+        assert payload["ok"] is True
+        assert payload["matched_count"] == 1
+        assert payload["items"][0]["keyword"] == "NVDA earnings"
+
+        with SessionLocal() as db:
+            brief = build_executive_briefing(db)
+            assert brief["google_trends_snapshot"]["finance_count"] == 2
+            assert "Google Trends" in brief["summary_markdown"]
+    finally:
+        fastapi_app.dependency_overrides.clear()
+
+
+
