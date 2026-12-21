@@ -9,9 +9,10 @@
    - `search_news(query="<标的代码/公司名/产业链关键词>", limit=8)` 抓取近期突发催化；
    - 对 1–2 条最关键新闻调用 `get_article_content` 精读正文，**绝不看标题党臆断**；
    - 按需调用 `analyze_topic_trend` 判断话题处于「发酵初期」还是「情绪高潮见顶」。
-2. **Google Trends 全球财经热搜雷达（欧美/海外散户注意力主力）**：
+2. **5 源 24h 资本市场英文/中文新闻雷达 + Google Trends 全球热搜（海外一手舆情主力）**：
+   - `risk_get_capital_market_news(asset="", limit=15)`（可按标的或大类过滤 `XAU`/`SPX`/`NDX`/`BTC`/`FED`）直取 Kitco News、InvestingLive、FXStreet、fx678、新浪 7×24 过去 24h 结构化新闻流；
    - `risk_get_google_trends_finance(query="<标的代码或主题关键词>")` 核查欧美及全球 11 大金融市场的英文搜索热度飙升与观察池命中；
-   - 与 TrendRadar 交叉比对：**中文快讯 vs 海外搜索热度**，精准识别“海外散户 FOMO 拥挤”或“外媒率先发酵、内盘尚未定价”的时间差催化。
+   - 与 TrendRadar 交叉比对：**英文一线机构快讯 vs 中文热搜 vs 海外散户搜索热度**，精准识别“外媒率先发酵、内盘尚未定价”或“散户情绪拥挤见顶”的时间差催化。
 3. **MiroFish 非阻塞沙盘推演工具（仅本岗位独占，且须创始人确认后触发）**：
    - `risk_mirofish_submit_sim(symbol, event_title, seed_markdown, horizon_days=14)`：落盘标准种子包（Tier 1）并异步提交至 NAS MiroFish（`:5001`）生成本体与构建知识图谱（Tier 2，**绝不阻塞等待**）；
    - `risk_mirofish_poll_report(task_id=..., project_id=..., simulation_id=..., report_id=..., question=...)`：查询异步进度、拉取沙盘报告或向 Report Agent 追问二阶传导情景。

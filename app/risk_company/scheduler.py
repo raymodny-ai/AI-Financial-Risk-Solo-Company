@@ -12,6 +12,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app.core.config import settings
 from app.models.database import SessionLocal
+from app.risk_company.data_providers.adapters.capital_market_news import CapitalMarketNewsAdapter
 from app.risk_company.data_providers.adapters.daily_macro_brief import DailyMacroBriefAdapter
 from app.risk_company.data_providers.adapters.google_trends import GoogleTrendsFinanceAdapter
 from app.risk_company.data_providers.adapters.pm_intel_feeds import PmIntelFeedsAdapter
@@ -132,6 +133,36 @@ class RiskScheduler:
             logger.info("Daily PM intel sync finished: ok=%s", pm_res.get("ok"))
         except Exception as exc:
             logger.warning("Daily PM intel sync failed: %s", exc)
+        try:
+            with self.session_factory() as db:
+                wl_rows = db.query(WatchlistItem).filter_by(enabled=True).all()
+                wl_terms = {w.symbol: (w.display_name or w.symbol) for w in wl_rows}
+            cn_res = CapitalMarketNewsAdapter(feeds_dir=self.runner.feeds_dir).sync_now(watchlist_terms=wl_terms)
+            logger.info(
+                "Daily Beijing 5-source capital news sync finished: ok=%s items=%s pdf=%s",
+                cn_res.get("ok"),
+                cn_res.get("item_count"),
+                bool(cn_res.get("pdf_path")),
+            )
+        except Exception as exc:
+            logger.warning("Daily Beijing capital news sync failed: %s", exc)
+
+    def _job_daily_us_premarket_news_sync(self) -> None:
+        """Zero-LLM 08:00 America/New_York deterministic 5-source capital news + dynamic A4 PDF (replaces legacy FinPanel cron)."""
+        logger.info("Scheduled job: running 08:00 ET 5-source capital market news + PDF sync...")
+        try:
+            with self.session_factory() as db:
+                wl_rows = db.query(WatchlistItem).filter_by(enabled=True).all()
+                wl_terms = {w.symbol: (w.display_name or w.symbol) for w in wl_rows}
+            res = CapitalMarketNewsAdapter(feeds_dir=self.runner.feeds_dir).sync_now(watchlist_terms=wl_terms)
+            logger.info(
+                "Daily 08:00 ET capital news sync finished: ok=%s items=%s pdf=%s",
+                res.get("ok"),
+                res.get("item_count"),
+                res.get("pdf_path"),
+            )
+        except Exception as exc:
+            logger.warning("Daily 08:00 ET capital news sync failed: %s", exc)
 
     def _job_daily_us_macro_brief_sync(self) -> None:
         """Zero-LLM Mon-Fri 10:00 America/New_York deterministic refresh: CBOE 3-chain gamma + 39 FRED + TreasuryDirect + Calendar."""
@@ -193,6 +224,12 @@ class RiskScheduler:
             self._job_daily_us_macro_brief_sync,
             CronTrigger(day_of_week="mon-fri", hour=10, minute=0, timezone=ZoneInfo("America/New_York")),
             id="daily_us_macro_brief_sync",
+            replace_existing=True,
+        )
+        self.scheduler.add_job(
+            self._job_daily_us_premarket_news_sync,
+            CronTrigger(hour=8, minute=0, timezone=ZoneInfo("America/New_York")),
+            id="daily_us_premarket_news_sync",
             replace_existing=True,
         )
         self.scheduler.start()

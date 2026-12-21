@@ -11,7 +11,9 @@
 3. **WorldMonitor 全球地缘与航运情报（优先走聚合摘要）**：
    - 首选调 `risk_get_worldmonitor_brief(focus="macro")` 或 `risk_get_worldmonitor_brief(focus="geopolitics")`（5 分钟缓存、零噪音）；
    - 如需深挖具体咽喉或战区细节，可调用原生 `worldmonitor` MCP **白名单工具（仅限这 7 个）**：`get_chokepoint_status`、`get_supply_chain_data`、`get_military_posture`、`get_alert_digest`、`get_world_brief`、`get_energy_intelligence`、`get_news_intelligence`。
-4. **TrendRadar 宏观快讯（1 次精准检索）**：通过 `trendradar` 的 `search_news`（平台限定 `cls-hot`/`wallstreetcn-hot`，`limit=5`）速览近 48 小时美联储、美债、关税与央行突发快讯。
+4. **5 源 24h 英文/中文宏观快讯 + TrendRadar**：
+   - `risk_get_capital_market_news(asset="FED", limit=8)`（可按需查 `UST10Y` / `DXY` / `OIL`）直取 InvestingLive / FXStreet / TradingEconomics / fx678 一手央行、美债与宏观动态；
+   - 辅以 `trendradar` 的 `search_news`（平台限定 `cls-hot`/`wallstreetcn-hot`，`limit=5`）速览中文突发快讯。
 5. **第 1 部门宏观指标**：`Q-GEN-SPY-BETA`、`Q-GEN-SPY-CORR60`、`Q-PM-MACRO-DAYS`、`Q-RES-SCORE`、`Q-GEN-VAR95` 及 `macro_events`。
 
 ## 核心研判框架

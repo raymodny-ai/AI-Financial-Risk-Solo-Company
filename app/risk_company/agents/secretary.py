@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.risk_company.data_providers.adapters.capital_market_news import CapitalMarketNewsAdapter
 from app.risk_company.data_providers.adapters.daily_macro_brief import DailyMacroBriefAdapter
 from app.risk_company.data_providers.adapters.google_trends import GoogleTrendsFinanceAdapter
 from app.risk_company.data_providers.adapters.pm_intel_feeds import PmIntelFeedsAdapter
@@ -291,6 +292,38 @@ def _build_daily_macro_brief_snapshot(feeds_dir: Optional[str | Path] = None) ->
     }
 
 
+def _build_capital_news_snapshot(feeds_dir: Optional[str | Path] = None) -> Dict[str, Any]:
+    """Load compact 5-source 24h capital market news summary (JSON/MD/PDF paths + top headlines)."""
+    adapter = CapitalMarketNewsAdapter(feeds_dir=feeds_dir)
+    latest = adapter.load_latest()
+    if not latest or not latest.get("ok"):
+        return {}
+    items = latest.get("items") or []
+    return {
+        "date": latest.get("date"),
+        "generated_at": latest.get("generated_at"),
+        "is_fresh": latest.get("is_fresh", True),
+        "item_count": latest.get("item_count", 0),
+        "en_count": latest.get("en_count", 0),
+        "cn_count": latest.get("cn_count", 0),
+        "watchlist_hit_count": latest.get("watchlist_hit_count", 0),
+        "sources_succeeded": latest.get("sources_succeeded") or [],
+        "asset_counts": latest.get("asset_counts") or {},
+        "markdown_path": latest.get("markdown_path"),
+        "pdf_path": latest.get("pdf_path"),
+        "top_items": [
+            {
+                "source": it.get("source"),
+                "published_at": it.get("published_at"),
+                "headline": it.get("headline"),
+                "affected_assets": it.get("affected_assets") or [],
+                "watchlist_hits": it.get("watchlist_hits") or [],
+            }
+            for it in items[:6]
+        ],
+    }
+
+
 def build_executive_briefing(db: Session) -> Dict[str, Any]:
     """Assemble zero-token structured executive briefing for Web Secretary Office and IM push."""
     pending_cards = (
@@ -430,6 +463,16 @@ def build_executive_briefing(db: Session) -> Dict[str, Any]:
         for sig in (macro_brief.get("risk_signals") or [])[:3]:
             lines.append(f"- 🧭 {sig}")
 
+    cap_news = _build_capital_news_snapshot()
+    if cap_news and cap_news.get("top_items"):
+        pdf_tag = f" · PDF已归档" if cap_news.get("pdf_path") else ""
+        lines.append(
+            f"\n**🗞️ 过去 24h 资本市场 5 源新闻简报（{cap_news.get('date')} · 共 {cap_news.get('item_count', 0)} 条：英文 {cap_news.get('en_count', 0)} / 中文 {cap_news.get('cn_count', 0)}{pdf_tag}）：**"
+        )
+        for it in cap_news["top_items"][:5]:
+            assets_s = ",".join((it.get("affected_assets") or ["MACRO"])[:3])
+            lines.append(f"- `{it.get('source')}` [{assets_s}] {str(it.get('headline') or '')[:95]}")
+
     return {
         "counts": {
             "awaiting_dispatch": len(awaiting_list),
@@ -446,6 +489,7 @@ def build_executive_briefing(db: Session) -> Dict[str, Any]:
         "pm_intel_snapshot": pm_intel,
         "google_trends_snapshot": gt_snap,
         "daily_macro_brief_snapshot": macro_brief,
+        "capital_news_snapshot": cap_news,
         "recent_lessons": [
             {"symbol": ls.symbol, "lesson_type": ls.lesson_type, "lesson_text": ls.lesson_text}
             for ls in recent_lessons
@@ -657,6 +701,34 @@ async def handle_secretary_chat(
             reply_parts.append("\n".join(mb_lines))
         else:
             reply_parts.append("⚠️ 美股流动性与 CBOE Gamma 简报暂未生成缓存，请稍后重试刷新。")
+
+    # 2a-capnews. Secretary default ownership: 5-source 24h capital market news + dynamic PDF
+    if any(k in low for k in ("24小时新闻", "资本市场新闻", "kitco", "finpanel", "财经新闻简报", "英文财经新闻")):
+        feeds_dir = getattr(runner, "feeds_dir", None) or settings.user_feeds_dir
+        wl_rows = db.query(WatchlistItem).filter_by(enabled=True).all()
+        wl_terms = {w.symbol: (w.display_name or w.symbol) for w in wl_rows}
+        cn_adapter = CapitalMarketNewsAdapter(feeds_dir=feeds_dir)
+        cn_res = await asyncio.to_thread(cn_adapter.sync_now, wl_terms)
+        actions.append(
+            {
+                "tool": "capital_market_news",
+                "status": "ok" if cn_res.get("ok") else "error",
+                "detail": f"items={cn_res.get('item_count', 0)}, pdf={bool(cn_res.get('pdf_path'))}",
+            }
+        )
+        if cn_res.get("ok"):
+            cn_lines = [
+                f"🗞️ **首席执行秘书 · 过去 24 小时资本市场新闻汇总（{cn_res.get('date')} · 零方向判断）**",
+                f"- 已聚合 `{', '.join(cn_res.get('sources_succeeded') or [])}` 共 **{cn_res.get('item_count', 0)}** 条（英文 `{cn_res.get('en_count', 0)}` / 中文 `{cn_res.get('cn_count', 0)}`）。",
+            ]
+            if cn_res.get("pdf_path"):
+                cn_lines.append(f"- 📄 动态日期 A4 PDF 已归档：`{cn_res['pdf_path']}`")
+            for idx_c, it in enumerate((cn_res.get("items") or [])[:8], 1):
+                a_s = ",".join((it.get("affected_assets") or ["MACRO"])[:3])
+                cn_lines.append(f"{idx_c}. `{it['source']}` [{a_s}] **{it['headline']}**")
+            reply_parts.append("\n".join(cn_lines))
+        else:
+            reply_parts.append(f"⚠️ 5 源资本市场新闻抓取失败（{cn_res.get('error')}），已保留上次缓存。")
 
     # 2b. Fetch online market data
     if any(k in clean_msg for k in ("拉取行情", "拉行情", "更新行情", "更新数据", "拉取")) and symbols:

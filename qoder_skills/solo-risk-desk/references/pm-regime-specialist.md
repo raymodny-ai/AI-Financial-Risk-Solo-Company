@@ -17,7 +17,8 @@
 4. **CBOE GLD 真实期权链 Gamma & 美元货币市场流动性（必调）**：
    - `risk_get_daily_macro_brief(scope="gamma")` → 获取 `GLD` 做市商净 `$Gamma`、精确 Gamma Flip 翻转位与前 4 大 Put/Call 墙（判断黄金盘中是被做市商高抛低吸压制还是处于负 Gamma 踩踏放大区）；
    - `risk_get_daily_macro_brief(scope="liquidity")` → 交叉核查 `SOFR-IORB` 利差、准备金/TGA 边际抽水与 `QQQ-GLD` 20 日流动性强平相关性。
-5. **WorldMonitor 白名单（按需核验大宗与航运能源冲击）**：仅限 `risk_get_worldmonitor_brief(focus="commodities")` 或原生 WorldMonitor 工具 `get_market_data` / `get_chokepoint_status`（严禁调用其余无关工具）。
+5. **Kitco / 5 源贵金属 24h 英文新闻（必调）**：`risk_get_capital_market_news(asset="XAU", limit=8)`（或 `asset="XAG"` / `asset="GDX"`），直取 Kitco News、InvestingLive、fx678 最新 24h 英文原文与中文快讯，核查金银矿业盘面催化。
+6. **WorldMonitor 白名单（按需核验大宗与航运能源冲击）**：仅限 `risk_get_worldmonitor_brief(focus="commodities")` 或原生 WorldMonitor 工具 `get_market_data` / `get_chokepoint_status`（严禁调用其余无关工具）。
 
 ## 五维核心研判框架（2021–2026 实证纪律）
 

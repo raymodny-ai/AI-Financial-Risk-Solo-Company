@@ -721,5 +721,171 @@ def test_daily_macro_brief_adapter_compact_slicing_fred_mirror_mcp_and_secretary
         fastapi_app.dependency_overrides.clear()
 
 
+@respx.mock
+def test_capital_market_news_5source_adapter_dynamic_pdf_mcp_and_secretary(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    from pathlib import Path
+    from fastapi.testclient import TestClient
+
+    from app.core.config import settings
+    from app.models.database import Base, get_db
+    from app.risk_company.agents.secretary import build_executive_briefing
+    from app.risk_company.data_providers.adapters.capital_market_news import (
+        CapitalMarketNewsAdapter,
+        FX678_KX_URL,
+        FXSTREET_RSS_URL,
+        INVESTINGLIVE_RSS_URL,
+        KITCO_NEWS_URL,
+        SINA_7X24_URL,
+        TE_GNEWS_RSS_URL,
+        parse_fx678_html,
+        parse_kitco_html,
+    )
+    from app.risk_company.llm.router import LLMRouter
+    from app.risk_company.orchestrator.runner import RiskWorkflowRunner
+    from main import app as fastapi_app
+
+    now_utc = datetime.now(timezone.utc)
+    iso_est = now_utc.strftime("%Y-%m-%dT%H:%M:%S+0000")
+    rfc_now = now_utc.strftime("%a, %d %b %Y %H:%M:%S GMT")
+    bj_ts14 = (now_utc + timedelta(hours=8)).strftime("%Y%m%d%H%M%S")
+    bj_day8 = bj_ts14[:8]
+    bj_fmt = (now_utc + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M:%S")
+
+    # 1. Mock all 5 sources cleanly
+    kitco_nd = {
+        "props": {
+            "pageProps": {
+                "dehydratedState": {
+                    "queries": [
+                        {
+                            "queryKey": ["newsLandingPage"],
+                            "state": {
+                                "data": {
+                                    "queue": {
+                                        "items": [
+                                            {
+                                                "title": "Gold and silver prices ease as 10-year Treasury yields climb above 5% ahead of PCE",
+                                                "urlAlias": "/news/article/test-gold-yields",
+                                                "updatedAt": iso_est,
+                                                "teaserSnippet": "Spot gold and silver fell while US 10-year Treasury yields and DXY rose.",
+                                            }
+                                        ]
+                                    }
+                                }
+                            },
+                        }
+                    ]
+                }
+            }
+        }
+    }
+    kitco_html = f'<html><script id="__NEXT_DATA__" type="application/json">{json.dumps(kitco_nd)}</script></html>'
+    il_rss = f"""<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel>
+        <item><title>Federal Reserve officials weigh January rate hike as inflation stays sticky</title>
+        <link>https://www.investinglive.com/news/fed-hike</link><pubDate>{rfc_now}</pubDate>
+        <description>Fed speakers signal caution on rate cuts while DXY and Nasdaq futures react.</description></item>
+    </channel></rss>"""
+    fxs_rss = f"""<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel>
+        <item><title>Bitcoin rebounds above 95k as NVDA leads Nasdaq tech rally</title>
+        <link>https://www.fxstreet.com/news/btc-ndx</link><pubDate>{rfc_now}</pubDate>
+        <description>Risk appetite lifts Bitcoin, S&amp;P 500 and Nasdaq.</description></item>
+    </channel></rss>"""
+    te_rss = f"""<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel>
+        <item><title>United States 10Y Treasury Yield rises - Trading Economics</title>
+        <link>https://tradingeconomics.com/united-states/government-bond-yield</link><pubDate>{rfc_now}</pubDate>
+        <description>US 10Y Treasury yield climbs on fiscal supply.</description></item>
+    </channel></rss>"""
+    fx678_html = f'<a href="https://www.fx678.com/C/{bj_day8}/{bj_ts14}1234.html">黄金与原油盘中波动：中东局势与美债收益率共振施压金价</a>'
+    sina_json = {
+        "result": {
+            "data": {
+                "feed": {
+                    "list": [
+                        {
+                            "rich_text": "【美联储流动性观察】隔夜回购利率SOFR走高，美元指数短线走强。",
+                            "create_time": bj_fmt,
+                            "docurl": "https://finance.sina.com.cn/7x24/test",
+                        }
+                    ]
+                }
+            }
+        }
+    }
+
+    # Verify timezone conversion accuracy on Kitco (-0500 -> +5h) & fx678 (Beijing -> -8h)
+    tz_kitco = parse_kitco_html(
+        '<html><script id="__NEXT_DATA__">{"props":{"pageProps":{"dehydratedState":{"queries":[{"state":{"data":{"q":{"items":[{"title":"Gold hits fresh level in NY trade","urlAlias":"/news/article/tz","updatedAt":"2026-12-21T09:00:00-0500"}]}}}}]}}}}</script></html>'
+    )
+    assert tz_kitco[0]["published_at"] == "2026-12-21T14:00:00Z"
+    tz_fx = parse_fx678_html('<a href="https://www.fx678.com/C/20261221/202612211600009999.html">黄金与美元走势快讯测试条目</a>')
+    assert tz_fx[0]["published_at"] == "2026-12-21T08:00:00Z"
+
+    respx.get(KITCO_NEWS_URL).mock(return_value=httpx.Response(200, text=kitco_html))
+    respx.get(INVESTINGLIVE_RSS_URL).mock(return_value=httpx.Response(200, text=il_rss))
+    respx.get(FXSTREET_RSS_URL).mock(return_value=httpx.Response(200, text=fxs_rss))
+    respx.get(TE_GNEWS_RSS_URL).mock(return_value=httpx.Response(200, text=te_rss))
+    respx.get(FX678_KX_URL).mock(return_value=httpx.Response(200, text=fx678_html))
+    respx.get(SINA_7X24_URL).mock(return_value=httpx.Response(200, json=sina_json))
+
+    feeds = tmp_path / "feeds"
+    adapter = CapitalMarketNewsAdapter(feeds_dir=feeds)
+    res = adapter.sync_now(watchlist_terms={"NVDA": "Nvidia", "GLD": "Gold"})
+    assert res["ok"] is True
+    assert res["item_count"] == 6
+    assert res["en_count"] == 4 and res["cn_count"] == 2
+    assert res["watchlist_hit_count"] >= 1
+    assert Path(res["markdown_path"]).exists()
+    assert "不含任何市场方向判断" in Path(res["markdown_path"]).read_text(encoding="utf-8")
+    # Dynamic date file naming (never hardcoded 2026-12-03!)
+    assert res["date"] in Path(res["markdown_path"]).name
+    if res.get("pdf_path"):
+        assert Path(res["pdf_path"]).exists()
+        assert Path(res["pdf_path"]).stat().st_size > 2000
+
+    # 2. Verify MCP #20 tool (`risk_get_capital_market_news`) + asset filtering + Secretary briefing integration
+    db_path = tmp_path / "cn_mcp.db"
+    engine = create_engine(f"sqlite:///{db_path}", connect_args={"check_same_thread": False})
+    import app.risk_company.models  # noqa: F401
+    Base.metadata.create_all(bind=engine)
+    SessionLocal = sessionmaker(bind=engine)
+
+    def _override_db():
+        db = SessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    monkeypatch.setattr(settings, "mcp_allow_lan_no_auth", True)
+    monkeypatch.setattr(settings, "user_feeds_dir", str(feeds))
+    fastapi_app.dependency_overrides[get_db] = _override_db
+    fastapi_app.state.risk_runner = RiskWorkflowRunner(SessionLocal, feeds, LLMRouter(provider="none"))
+    try:
+        client = TestClient(fastapi_app)
+        r = client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "risk_get_capital_market_news", "arguments": {"asset": "XAU", "refresh": False}},
+            },
+        )
+        assert r.status_code == 200
+        payload = json.loads(r.json()["result"]["content"][0]["text"])
+        assert payload["ok"] is True
+        assert payload["matched_count"] >= 2
+        assert all("XAU" in it["affected_assets"] for it in payload["items"])
+
+        with SessionLocal() as db:
+            brief = build_executive_briefing(db)
+            assert brief["capital_news_snapshot"]["item_count"] == 6
+            assert "资本市场 5 源新闻简报" in brief["summary_markdown"]
+    finally:
+        fastapi_app.dependency_overrides.clear()
+
+
+
 
 

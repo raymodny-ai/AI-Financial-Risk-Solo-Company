@@ -1,4 +1,4 @@
-"""19 deterministic MCP tools exposing the Solo AI Risk Desk v7.0 kernel to Qoder CN & MCP clients."""
+"""20 deterministic MCP tools exposing the Solo AI Risk Desk v7.0 kernel to Qoder CN & MCP clients."""
 from __future__ import annotations
 
 import asyncio
@@ -19,6 +19,7 @@ from app.risk_company.agents.registry import (
 from app.risk_company.agents.risk_compliance import verify_provenance
 from app.risk_company.agents.schemas import ClaimRef
 from app.risk_company.agents.secretary import build_executive_briefing
+from app.risk_company.data_providers.adapters.capital_market_news import CapitalMarketNewsAdapter
 from app.risk_company.data_providers.adapters.daily_macro_brief import DailyMacroBriefAdapter
 from app.risk_company.data_providers.adapters.google_trends import GoogleTrendsFinanceAdapter
 from app.risk_company.data_providers.adapters.mirofish import MIROFISH_ADAPTER
@@ -319,6 +320,32 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "default": False,
                     "description": "是否立即联网重跑确定性拉取与计算（CBOE+39条FRED+TreasuryDirect，耗时约10-25秒，同时自动镜像刷新 user_feeds/reference/ 下的 FRED 序列）",
                 },
+            },
+        },
+    },
+    {
+        "name": "risk_get_capital_market_news",
+        "description": "（5 源 24 小时资本市场新闻雷达 + 动态日期 A4 PDF 归档）纯 httpx 聚合第一梯队英文源（Kitco News、InvestingLive、FXStreet/TradingEconomics）与第二梯队中文快讯（fx678、新浪财经 7×24），按 XAU/XAG/GDX/DXY/SPX/NDX/UST10Y/TIPS/BTC/OIL/FED 过滤，零方向判断纯事实汇总。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "asset": {
+                    "type": "string",
+                    "default": "",
+                    "description": "可选按影响资产代码过滤（如 XAU、XAG、GDX、DXY、SPX、NDX、UST10Y、TIPS、BTC、OIL、FED）",
+                },
+                "tier": {
+                    "type": "string",
+                    "enum": ["all", "EN_TIER1", "CN_TIER2"],
+                    "default": "all",
+                    "description": "可选按语种梯队过滤（EN_TIER1 英文原文 / CN_TIER2 中文快讯 / all 全部）",
+                },
+                "refresh": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "是否立即重新联网抓取 5 源并重生成当日 JSON + Markdown + A4 PDF",
+                },
+                "limit": {"type": "integer", "default": 20, "minimum": 1, "maximum": 30},
             },
         },
     },
@@ -1019,6 +1046,50 @@ def _tool_get_daily_macro_brief(args: Dict[str, Any], db: Session, runner: Any) 
     return summary
 
 
+def _tool_get_capital_market_news(args: Dict[str, Any], db: Session, runner: Any) -> Dict[str, Any]:
+    adapter = CapitalMarketNewsAdapter(feeds_dir=_get_feeds_dir(runner))
+    refresh = bool(args.get("refresh", False))
+    asset_filter = str(args.get("asset") or "").strip().upper()
+    tier_filter = str(args.get("tier") or "all").strip()
+    limit = max(1, min(30, int(args.get("limit") or 20)))
+
+    data = adapter.load_latest()
+    if refresh or not data.get("ok"):
+        wl_rows = db.query(WatchlistItem).filter_by(enabled=True).all()
+        wl_terms = {w.symbol: (w.display_name or w.symbol) for w in wl_rows}
+        data = adapter.sync_now(watchlist_terms=wl_terms)
+
+    items = list(data.get("items") or [])
+    if asset_filter:
+        items = [
+            it
+            for it in items
+            if asset_filter in (it.get("affected_assets") or [])
+            or asset_filter in (it.get("watchlist_hits") or [])
+        ]
+    if tier_filter in ("EN_TIER1", "CN_TIER2"):
+        items = [it for it in items if it.get("tier") == tier_filter]
+
+    return {
+        "ok": bool(data.get("ok")),
+        "date": data.get("date"),
+        "generated_at": data.get("generated_at"),
+        "period_covered": data.get("period_covered"),
+        "is_fresh": data.get("is_fresh", True),
+        "sources_succeeded": data.get("sources_succeeded") or [],
+        "total_count": data.get("item_count", 0),
+        "en_count": data.get("en_count", 0),
+        "cn_count": data.get("cn_count", 0),
+        "watchlist_hit_count": data.get("watchlist_hit_count", 0),
+        "matched_count": len(items),
+        "asset_counts": data.get("asset_counts") or {},
+        "markdown_path": data.get("markdown_path"),
+        "pdf_path": data.get("pdf_path"),
+        "items": items[:limit],
+        "error": data.get("error"),
+    }
+
+
 _HANDLERS = {
     "risk_get_briefing": _tool_get_briefing,
     "risk_manage_watchlist": _tool_manage_watchlist,
@@ -1039,11 +1110,12 @@ _HANDLERS = {
     "risk_sync_pm_intel_feeds": _tool_sync_pm_intel_feeds,
     "risk_get_google_trends_finance": _tool_get_google_trends_finance,
     "risk_get_daily_macro_brief": _tool_get_daily_macro_brief,
+    "risk_get_capital_market_news": _tool_get_capital_market_news,
 }
 
 
 def dispatch_tool_call(name: str, arguments: Dict[str, Any], db: Session, runner: Any = None) -> Dict[str, Any]:
-    """Execute one of the 19 deterministic MCP tools and return a JSON-serializable dict."""
+    """Execute one of the 20 deterministic MCP tools and return a JSON-serializable dict."""
     handler = _HANDLERS.get(name)
     if handler is None:
         raise KeyError(f"Unknown MCP tool: {name}")
