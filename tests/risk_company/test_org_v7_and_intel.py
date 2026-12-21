@@ -398,3 +398,48 @@ def test_pm_intel_feeds_sync_fx_cross_asset_cftc_cot_sge_premium_and_aisc(tmp_pa
     ):
         assert mid in snap.metrics and snap.metrics[mid].value is not None
 
+
+@pytest.mark.asyncio
+async def test_secretary_owns_pm_data_updates_and_synthesizes_new_angles(tmp_path, monkeypatch):
+    from app.risk_company.agents.secretary import build_executive_briefing, handle_secretary_chat
+
+    feeds = tmp_path / "feeds"
+    ensure_seed_samples(feeds)
+    ref_dir = feeds / "reference"
+    ref_dir.mkdir(parents=True, exist_ok=True)
+    start = date(2025, 1, 2)
+    _make_ref_csv(ref_dir / "XAUUSD.csv", start, 260, lambda i: 3200.0 + i * 1.6)
+    _make_ref_csv(ref_dir / "XAGUSD.csv", start, 260, lambda i: 41.0 + i * 0.005)
+    _make_ref_csv(ref_dir / "USDCNY.csv", start, 260, lambda i: 6.72)
+    _make_ref_csv(ref_dir / "SGE_AU9999.csv", start, 260, lambda i: 790.0)
+    _make_ref_csv(ref_dir / "CFTC_COT_GOLD.csv", start, 60, lambda i: 200000.0 - i * 1500.0)
+    _make_ref_csv(ref_dir / "CFTC_COT_SILVER.csv", start, 60, lambda i: 50000.0 - i * 900.0)
+
+    db_path = tmp_path / "sec_pm.db"
+    engine = create_engine(f"sqlite:///{db_path}", connect_args={"check_same_thread": False})
+    import app.risk_company.models  # noqa: F401
+    Base.metadata.create_all(bind=engine)
+    SessionLocal = sessionmaker(bind=engine)
+    monkeypatch.setattr(settings, "user_feeds_dir", str(feeds))
+    runner = RiskWorkflowRunner(SessionLocal, feeds, LLMRouter(provider="none"))
+
+    with SessionLocal() as db:
+        res = await handle_secretary_chat(
+            "把央行购金更新为 820 吨、AISC 更新为 1620 美元，并整理新角度",
+            db=db,
+            runner=runner,
+        )
+        assert res["guardrail_triggered"] is False
+        assert any(a["tool"] == "sync_pm_intel_feeds" for a in res["actions_taken"])
+        assert "820" in res["reply"]
+        assert "1620" in res["reply"]
+        assert "新数据带来的新角度与观点" in res["reply"]
+
+        briefing = build_executive_briefing(db)
+        pm_snap = briefing.get("pm_intel_snapshot") or {}
+        assert pm_snap.get("cb_buying_ytd_tonnes") == 820.0
+        assert pm_snap.get("aisc_usd_oz") == 1620.0
+        assert pm_snap.get("aisc_margin_pct") is not None and pm_snap["aisc_margin_pct"] > 50.0
+        assert len(pm_snap.get("new_angles") or []) >= 2
+
+

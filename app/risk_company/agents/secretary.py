@@ -4,13 +4,16 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
+import pandas as pd
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.risk_company.data_providers.adapters.pm_intel_feeds import PmIntelFeedsAdapter
 from app.risk_company.data_providers.provider import UserFeedDataProvider
 from app.risk_company.data_providers.schemas import AssetClass, HorizonTag, validate_safe_symbol
 from app.risk_company.llm.router import LLMRouter, ModelTier
@@ -89,6 +92,145 @@ def _check_protected_guardrail(message: str) -> Optional[str]:
             "如果您需要先看某张体检卡的核心分歧或指标详情，直接把代码或卡号发给我即可！"
         )
     return None
+
+
+def _build_pm_intel_snapshot(feeds_dir: Optional[str | Path] = None) -> Dict[str, Any]:
+    """Assemble zero-token precious metals full-stack telemetry and deterministic cross-signal angles for the Secretary."""
+    base = Path(feeds_dir) if feeds_dir is not None else Path(settings.user_feeds_dir)
+    ref_dir = base / "reference"
+    if not ref_dir.exists():
+        return {}
+
+    def _read_series(name: str) -> pd.Series:
+        p = ref_dir / f"{name}.csv"
+        if not p.exists():
+            return pd.Series(dtype=float)
+        try:
+            df = pd.read_csv(p)
+            if "value" not in df.columns:
+                return pd.Series(dtype=float)
+            return pd.to_numeric(df["value"], errors="coerce").dropna()
+        except Exception:
+            return pd.Series(dtype=float)
+
+    def _last_date(name: str) -> Optional[str]:
+        p = ref_dir / f"{name}.csv"
+        if not p.exists():
+            return None
+        try:
+            df = pd.read_csv(p)
+            if "date" in df.columns and not df.empty:
+                return str(df["date"].iloc[-1])[:10]
+        except Exception:
+            pass
+        return None
+
+    snap: Dict[str, Any] = {}
+    angles: List[str] = []
+
+    xau = _read_series("XAUUSD")
+    xag = _read_series("XAGUSD")
+    cny = _read_series("USDCNY")
+    sge = _read_series("SGE_AU9999")
+    cot_g = _read_series("CFTC_COT_GOLD")
+    cot_s = _read_series("CFTC_COT_SILVER")
+
+    xau_v = round(float(xau.iloc[-1]), 2) if not xau.empty else None
+    xag_v = round(float(xag.iloc[-1]), 3) if not xag.empty else None
+    cny_v = round(float(cny.iloc[-1]), 4) if not cny.empty else None
+    if xau_v is not None:
+        snap["xau_usd"] = xau_v
+    if xag_v is not None:
+        snap["xag_usd"] = xag_v
+    if xau_v and xag_v and xag_v > 0:
+        gsr = round(xau_v / xag_v, 2)
+        snap["true_gsr"] = gsr
+        try:
+            g_df = pd.read_csv(ref_dir / "XAUUSD.csv")[["date", "value"]].rename(columns={"value": "g"})
+            s_df = pd.read_csv(ref_dir / "XAGUSD.csv")[["date", "value"]].rename(columns={"value": "s"})
+            m = g_df.merge(s_df, on="date", how="inner")
+            r = (pd.to_numeric(m["g"], errors="coerce") / pd.to_numeric(m["s"], errors="coerce")).dropna()
+            if len(r) >= 20:
+                tail = r.iloc[-min(250, len(r)):]
+                snap["true_gsr_pctile_250d"] = round(float((tail <= float(tail.iloc[-1])).mean() * 100.0), 1)
+        except Exception:
+            pass
+
+    if len(cot_g) >= 12:
+        snap["cftc_gold_net_long"] = round(float(cot_g.iloc[-1]), 0)
+        snap["cftc_gold_pctile_3y"] = round(float((cot_g <= float(cot_g.iloc[-1])).mean() * 100.0), 1)
+        snap["cftc_gold_date"] = _last_date("CFTC_COT_GOLD")
+    if len(cot_s) >= 12:
+        snap["cftc_silver_net_long"] = round(float(cot_s.iloc[-1]), 0)
+        snap["cftc_silver_pctile_3y"] = round(float((cot_s <= float(cot_s.iloc[-1])).mean() * 100.0), 1)
+
+    if not sge.empty:
+        sge_v = round(float(sge.iloc[-1]), 2)
+        snap["sge_au9999_rmb"] = sge_v
+        if xau_v and cny_v and xau_v > 0 and cny_v > 0:
+            parity = (xau_v * cny_v) / 31.1035
+            snap["sge_prem_pct"] = round((sge_v / parity - 1.0) * 100.0, 2)
+
+    fund_path = ref_dir / "pm_fundamentals.json"
+    if fund_path.exists():
+        try:
+            pf = json.loads(fund_path.read_text(encoding="utf-8"))
+            cb = pf.get("central_bank_net_purchases_tonnes") or {}
+            snap["as_of_quarter"] = pf.get("as_of_quarter", "")
+            if cb.get("2026_ytd_q1_q3") is not None:
+                snap["cb_buying_ytd_tonnes"] = float(cb["2026_ytd_q1_q3"])
+            if pf.get("global_gold_aisc_usd_oz") is not None:
+                aisc = float(pf["global_gold_aisc_usd_oz"])
+                snap["aisc_usd_oz"] = aisc
+                if xau_v and xau_v > 0:
+                    snap["aisc_margin_pct"] = round((xau_v - aisc) / xau_v * 100.0, 1)
+        except Exception:
+            pass
+
+    if not snap:
+        return {}
+
+    # Cross-signal deterministic new angles for founder briefing
+    gsr_p = snap.get("true_gsr_pctile_250d")
+    cot_sp = snap.get("cftc_silver_pctile_3y")
+    cot_gp = snap.get("cftc_gold_pctile_3y")
+    sge_p = snap.get("sge_prem_pct")
+    aisc_m = snap.get("aisc_margin_pct")
+
+    if gsr_p is not None and gsr_p >= 85.0 and cot_sp is not None and cot_sp <= 15.0:
+        angles.append(
+            f"金银比处于近一年极高位（{snap.get('true_gsr')}，250日分位 {gsr_p}%）且白银 CFTC COT 仅 {cot_sp}% 分位，反映白银投机盘已大幅出清，若后续实际利率见顶回落，白银相对黄金的均值回归弹性值得重点跟踪（但须严守高波仓位预算）。"
+        )
+    if cot_gp is not None:
+        if cot_gp <= 30.0:
+            angles.append(
+                f"黄金 CFTC 管理基金净多头 3 年分位仅 {cot_gp}%（{int(snap['cftc_gold_net_long'])} 手），筹码结构并不拥挤——说明近期承压更多来自高利率/强平外生冲击，而非多头过度拥挤踩踏。"
+            )
+        elif cot_gp >= 85.0:
+            angles.append(
+                f"黄金 CFTC 管理基金净多头 3 年分位高达 {cot_gp}%，期货多头显著拥挤，谨防宏观催化兑现后获利盘集中回吐。"
+            )
+    if sge_p is not None:
+        if sge_p >= 0.35:
+            angles.append(
+                f"上金所 Au99.99 相对国际平价维持正溢价（{sge_p:+.2f}%），显示国内实物买盘承接偏强，对内盘黄金形成一定托底支撑。"
+            )
+        elif sge_p <= -0.35:
+            angles.append(
+                f"上金所 Au99.99 出现境内贴水（{sge_p:+.2f}%），提示国内现货买盘趋于谨慎，内盘弹性弱于外盘美元金价。"
+            )
+    if aisc_m is not None:
+        if aisc_m >= 45.0:
+            angles.append(
+                f"按最新现货金价与基准 AISC（${snap.get('aisc_usd_oz')}/oz）测算，全球金矿行业盈利安全垫高达 {aisc_m}%，若金矿股（GDX/GDXJ）随大盘 Beta 错杀回调，盈利底座仍具备较强经营杠杆缓冲。"
+            )
+        elif aisc_m <= 25.0:
+            angles.append(
+                f"全球金矿行业 AISC 盈利安全垫收窄至 {aisc_m}%，矿业股抗跌缓冲显著减弱，配置应优先向实物黄金（GLD/IAU）收敛。"
+            )
+
+    snap["new_angles"] = angles
+    return snap
 
 
 def build_executive_briefing(db: Session) -> Dict[str, Any]:
@@ -181,6 +323,25 @@ def build_executive_briefing(db: Session) -> Dict[str, Any]:
             hold = " [已持仓]" if ra["is_holding"] else ""
             lines.append(f"- {icon} `{ra['symbol']}`{hold} ({ra['last_data_date'] or '无日期'})")
 
+    pm_intel = _build_pm_intel_snapshot()
+    if pm_intel:
+        bits = []
+        if pm_intel.get("true_gsr") is not None:
+            p_str = f" (250日分位 {pm_intel['true_gsr_pctile_250d']}%)" if pm_intel.get("true_gsr_pctile_250d") is not None else ""
+            bits.append(f"真金银比 `{pm_intel['true_gsr']}`{p_str}")
+        if pm_intel.get("cftc_gold_pctile_3y") is not None:
+            bits.append(f"CFTC黄金COT `{pm_intel['cftc_gold_pctile_3y']}%`")
+        if pm_intel.get("cftc_silver_pctile_3y") is not None:
+            bits.append(f"白银COT `{pm_intel['cftc_silver_pctile_3y']}%`")
+        if pm_intel.get("sge_prem_pct") is not None:
+            bits.append(f"上金所溢价 `{pm_intel['sge_prem_pct']:+.2f}%`")
+        if pm_intel.get("aisc_margin_pct") is not None:
+            bits.append(f"金矿AISC安全垫 `{pm_intel['aisc_margin_pct']}%`")
+        if bits:
+            lines.append("\n**🪙 贵金属全栈底数速览：**\n- " + " · ".join(bits))
+        for ang in (pm_intel.get("new_angles") or [])[:3]:
+            lines.append(f"- 💡 {ang}")
+
     return {
         "counts": {
             "awaiting_dispatch": len(awaiting_list),
@@ -194,6 +355,7 @@ def build_executive_briefing(db: Session) -> Dict[str, Any]:
         "awaiting_dispatch": awaiting_list,
         "pending_cards": pending_list,
         "radar_alerts": radar_alerts,
+        "pm_intel_snapshot": pm_intel,
         "recent_lessons": [
             {"symbol": ls.symbol, "lesson_type": ls.lesson_type, "lesson_text": ls.lesson_text}
             for ls in recent_lessons
@@ -286,6 +448,70 @@ async def handle_secretary_chat(
                 reply_parts.append(f"✅ 已将 **{sym}** 从观察池移除。")
             else:
                 reply_parts.append(f"观察池中未找到 **{sym}**。")
+
+    # 2a-pm. Secretary default ownership: PM full-stack intel sync, quarterly CB/AISC updates & fresh-angle synthesis
+    is_pm_sync_req = any(
+        k in clean_msg
+        for k in ("同步贵金属", "刷新贵金属", "更新贵金属", "贵金属情报", "贵金属底数", "同步金银", "刷新金银")
+    )
+    cb_match = re.search(r"央行(?:净)?购金[^\d]{0,12}(\d+(?:\.\d+)?)\s*吨?", clean_msg)
+    aisc_match = re.search(r"aisc[^\d]{0,12}(\d+(?:\.\d+)?)", clean_msg, flags=re.IGNORECASE)
+    qtr_match = re.search(r"(20\d{2}Q[1-4])", clean_msg.upper())
+    if is_pm_sync_req or cb_match or aisc_match:
+        feeds_dir = getattr(runner, "feeds_dir", None) or settings.user_feeds_dir
+        pm_adapter = PmIntelFeedsAdapter(feeds_dir=feeds_dir)
+        overrides: Dict[str, Any] = {}
+        if cb_match:
+            overrides["cb_ytd_tonnes"] = float(cb_match.group(1))
+        if aisc_match:
+            overrides["aisc_usd_oz"] = float(aisc_match.group(1))
+        if qtr_match:
+            overrides["as_of_quarter"] = qtr_match.group(1)
+
+        sync_res = await asyncio.to_thread(
+            pm_adapter.sync_now,
+            include_yahoo=is_pm_sync_req,
+            include_cftc=is_pm_sync_req,
+            include_sge=is_pm_sync_req,
+            fundamentals_overrides=overrides or None,
+        )
+        pm_snap = _build_pm_intel_snapshot(feeds_dir)
+        actions.append(
+            {
+                "tool": "sync_pm_intel_feeds",
+                "status": "ok" if sync_res.get("ok") else "partial",
+                "detail": f"full_sync={is_pm_sync_req}, overrides={list(overrides.keys())}",
+            }
+        )
+        sec_lines = ["🪙 **首席执行秘书 · 贵金属数据更新与增量新视角简报**"]
+        if is_pm_sync_req:
+            y_cnt = (sync_res.get("yahoo_cross_asset") or {}).get("synced_count", 0)
+            c_ok = (sync_res.get("cftc_cot") or {}).get("ok", False)
+            s_ok = (sync_res.get("sge_au9999") or {}).get("ok", False)
+            sec_lines.append(
+                f"- **数据刷新结果**：跨资产/外汇/真金银比已同步 `{y_cnt}` 项 · CFTC COT `{'成功' if c_ok else '异常'}` · 上金所 Au99.99 `{'成功' if s_ok else '异常'}`"
+            )
+        if overrides:
+            upd_desc = "、".join(f"{k}={v}" for k, v in overrides.items())
+            sec_lines.append(f"- **季度基本面已落盘更新**：`{upd_desc}`（已自动重算金矿 AISC 实时盈利安全垫）")
+        if pm_snap:
+            kpi = []
+            if pm_snap.get("true_gsr") is not None:
+                kpi.append(f"真金银比 `{pm_snap['true_gsr']}`（250日分位 `{pm_snap.get('true_gsr_pctile_250d', '--')}%`）")
+            if pm_snap.get("cftc_gold_pctile_3y") is not None:
+                kpi.append(f"CFTC黄金COT `{pm_snap['cftc_gold_pctile_3y']}%` / 白银 `{pm_snap.get('cftc_silver_pctile_3y', '--')}%`")
+            if pm_snap.get("sge_prem_pct") is not None:
+                kpi.append(f"上金所溢价 `{pm_snap['sge_prem_pct']:+.2f}%`")
+            if pm_snap.get("aisc_margin_pct") is not None:
+                kpi.append(f"金矿AISC安全垫 `{pm_snap['aisc_margin_pct']}%`（基准 `${pm_snap.get('aisc_usd_oz')}/oz`）")
+            if kpi:
+                sec_lines.append("- **最新核心底数**：" + " · ".join(kpi))
+            if pm_snap.get("new_angles"):
+                sec_lines.append("\n**💡 新数据带来的新角度与观点：**")
+                for idx_a, ang in enumerate(pm_snap["new_angles"], 1):
+                    sec_lines.append(f"{idx_a}. {ang}")
+        sec_lines.append("\n**🎯 秘书建议下一步**：如需据此深度验证，可直接回复「深度体检 GLD / SLV / GDX」，我按四道验收门禁为您推进。")
+        reply_parts.append("\n".join(sec_lines))
 
     # 2b. Fetch online market data
     if any(k in clean_msg for k in ("拉取行情", "拉行情", "更新行情", "更新数据", "拉取")) and symbols:
