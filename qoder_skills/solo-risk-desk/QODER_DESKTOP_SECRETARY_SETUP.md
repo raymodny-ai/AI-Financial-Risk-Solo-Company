@@ -1,6 +1,6 @@
 # Qoder CN Desktop「首席执行秘书」专属智能体融合与配置指南
 
-本指南帮助你把 **Solo AI Risk Desk v7.0** 的 **0 号位首席执行秘书** 以 **独立专属智能体（`chief-secretary`）** 形态原生接入 Qoder CN（支持文件级子智能体 + Desktop UI 侧边栏独立智能体 + 智能体团队 Agent Team）。
+本指南帮助你把 **Solo AI Risk Desk v7.0** 的 **0 号位首席执行秘书** 以 **独立专属智能体（`@秘书`）** 形态原生接入 Qoder CN（支持文件级子智能体 + Desktop UI 侧边栏独立智能体 + 智能体团队 Agent Team）。
 
 ---
 
@@ -8,7 +8,7 @@
 
 | 层级 | 载体 | 职责边界 | 工具层硬隔离（安全锁） |
 | :--- | :--- | :--- | :--- |
-| **专属智能体层（日常中枢）** | **`chief-secretary`**（0 号位首席执行秘书） | 盘前晨报(`08:45 ET`)、盘中 20 分钟哨兵播报、盘后复盘(`18:15 ET`)、贵金属全栈刷新与新视角、观察池维护、轻量雷达、24h 新闻/PDF | **允许**：仅 14 个秘书只读/行政类 MCP 工具 + `Read`<br>**硬禁用**：`Write` / `Edit` / `Bash` / `risk_submit_decision` / `risk_save_card` / `risk_mirofish_submit_sim` |
+| **专属智能体层（日常中枢）** | **`@秘书`**（0 号位首席执行秘书） | 盘前晨报(`08:45 ET`)、盘中 20 分钟哨兵播报、盘后复盘(`18:15 ET`)、贵金属全栈刷新与新视角、观察池维护、轻量雷达、24h 新闻/PDF | **允许**：仅 14 个秘书只读/行政类 MCP 工具 + `Read`<br>**硬禁用**：`Write` / `Edit` / `Bash` / `risk_submit_decision` / `risk_save_card` / `risk_mirofish_submit_sim` |
 | **主投研会话层（深检与终审）** | **默认主智能体 + `solo-risk-desk` 技能** | 单标的四道门禁深度体检（第 1–4 部门 6 席专家、多空对抗、数字溯源）、MiroFish 沙盘推演、创始人 Gate 4 终审签发与红灯覆写归因 | 拥有完整 22 个 `solo-ai-risk-desk` MCP + `trendradar` + `worldmonitor` 工具 |
 
 **三大收益**：
@@ -20,30 +20,30 @@
 
 ## 二、文件级自定义智能体（已自动同步到三端）
 
-标准定义文件已自动部署至以下 4 处，打开 Qoder CLI / IDE 或在对话中直接 `@chief-secretary` / 委派给「首席执行秘书」即可生效：
+标准定义文件已自动部署至以下 4 处，打开 Qoder CLI / IDE 或在对话中直接输入 **`@秘书`** 即可召唤：
 
-1. **项目仓库（Git 版本控制）**：`.qoder/agents/chief-secretary.md`（镜像备份于 `qoder_skills/solo-risk-desk/agents/chief-secretary.md`）
-2. **本机 Win11 全局**：`C:\Users\raylan\.qoder-cn\agents\chief-secretary.md` 与 `C:\Users\raylan\.qoder\agents\chief-secretary.md`
-3. **NAS Qoder Desktop 全局**：`/vol1/1002/qoder-desktop/config/.qoder-cn/agents/chief-secretary.md` 与 `/vol1/1002/qoder-desktop/config/.qoder/agents/chief-secretary.md`
+1. **项目仓库（Git 版本控制）**：`.qoder/agents/秘书.md`（镜像备份于 `qoder_skills/solo-risk-desk/agents/秘书.md`）
+2. **本机 Win11 全局**：`C:\Users\raylan\.qoder-cn\agents\秘书.md` 与 `C:\Users\raylan\.qoder\agents\秘书.md`
+3. **NAS Qoder Desktop 全局**：`/vol1/1002/qoder-desktop/config/.qoder-cn/agents/秘书.md` 与 `/vol1/1002/qoder-desktop/config/.qoder/agents/秘书.md`
 
 ---
 
-## 三、在 Qoder CN Desktop UI 里新建独立「首席执行秘书」侧边栏智能体（2 分钟）
+## 三、在 Qoder CN Desktop UI 里新建独立「`@秘书`」侧边栏智能体（2 分钟）
 
 > **工程说明**：Qoder CN Desktop 的侧边栏智能体档案（`agent_profiles`）带云端账号同步 `server_agent_id` 与发件箱队列，**切勿手改 `main.sqlite` 硬插记录**；按以下 4 步在 UI 新建即可双端（Win11 + NAS）自动同步：
 
 1. 打开 Qoder CN Desktop → 进入 **设置 / 智能体（Agents）→ 新建智能体**；
 2. 填写基础信息：
-   - **名称**：`首席执行秘书 · Solo Risk Desk`
+   - **名称**：**`秘书`**（精确填这两个字，之后在对话和智能体团队里直接敲 **`@秘书`** 就能召唤！）
    - **简介**：`0号位专职秘书：美股盘前/盘后分时段简报、盘中20分钟异动哨兵播报、贵金属全栈底数刷新与新视角、观察池行政与轻量雷达（只读与汇报，绝不越权终审）`
    - **模型**：保持默认 / 继承会话（或按需选本地 `qwen38-flash-next` / `qwen4-35b-a3b`）
    - **关联 MCP**：仅勾选 **`solo-ai-risk-desk`**（不勾选 `pcsx2`、`nanolize`、`worldmonitor` 避免 107 工具噪音）
    - **关联技能（Skills）**：勾选 **`solo-risk-desk`**
    - **工具权限（如 UI 支持细粒度勾选）**：关闭文件写入 / 终端执行，以及 `risk_submit_decision`、`risk_save_card`、`risk_mirofish_submit_sim`
-3. **系统提示词（System Prompt）**：直接复制 `.qoder/agents/chief-secretary.md` 中 `---` 分隔线以下的正文粘贴即可；
+3. **系统提示词（System Prompt）**：直接复制 `.qoder/agents/秘书.md` 中 `---` 分隔线以下的正文粘贴即可；
 4. **进阶 · 组建「智能体团队（Agent Team）」**：
    - 在 **设置 → 智能体团队** 中新建团队 `Solo AI Risk Desk 投研公司`：
-     - **负责人（Leader）**：设为刚才建好的 **`首席执行秘书 · Solo Risk Desk`**；
+     - **负责人（Leader）**：设为刚才建好的 **`秘书`**；
      - **成员**：加入你现有的默认通用/投研主智能体（拥有完整 22 个 MCP + TrendRadar + WorldMonitor）；
      - **协作指令**：
        > 日常早晚报、盘中异动、贵金属底数同步、观察池维护由 Leader（首席执行秘书）直接闭环答复；凡涉及单标的四道门禁深度体检、MiroFish 沙盘推演或 Gate 4 终审归档，由 Leader 整理第 1 部门底数与背景后派发给投研成员执行，且每道部门出口必须暂停等待创始人验收。
