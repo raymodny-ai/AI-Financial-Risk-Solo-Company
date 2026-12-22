@@ -22,6 +22,7 @@ from app.risk_company.data_providers.adapters.google_trends import GoogleTrendsF
 from app.risk_company.data_providers.adapters.intraday_sentinel import IntradaySentinelAdapter
 from app.risk_company.data_providers.adapters.nq_gamma_brief import NqGammaBriefAdapter
 from app.risk_company.data_providers.adapters.pm_intel_feeds import PmIntelFeedsAdapter
+from app.risk_company.data_providers.adapters.us_macro_calendar import UsMacroCalendarAdapter
 from app.risk_company.data_providers.provider import UserFeedDataProvider
 from app.risk_company.data_providers.schemas import AssetClass, HorizonTag, validate_safe_symbol
 from app.risk_company.llm.router import LLMRouter, ModelTier
@@ -417,6 +418,14 @@ DELIVERY_SCHEDULE: List[Dict[str, str]] = [
         "delivery": "静默刷新缓存，供亚洲时段查阅",
     },
     {
+        "phase": "美股开盘前 · 美国主要经济数据排期采集 (TE)",
+        "time_et": "周一至周五 08:00 ET",
+        "time_bj": "21:00 (冬) / 20:00 (夏)",
+        "job_id": "nas_systemd:te-calendar-sync (pre_market)",
+        "data_scope": "NAS qoder-desktop 匿名 Chromium (TZ=UTC) 抓取 zh.tradingeconomics.com/calendar 当日及未来 10 日美国 2–3 星数据排期与一致预期（静默入库）",
+        "delivery": "落盘增量 TSV + calendar_tool.py 归并，供 08:45 ET 秘书盘前晨报展示",
+    },
+    {
         "phase": "美股开盘前 · 数据准备",
         "time_et": "周一至周五 08:15 ET",
         "time_bj": "21:15 (冬) / 20:15 (夏)",
@@ -447,6 +456,14 @@ DELIVERY_SCHEDULE: List[Dict[str, str]] = [
         "job_id": "daily_nq_gamma_brief_sync",
         "data_scope": "niubitrader NQ 0DTE 全节 780 帧净 Gamma / Vanna / Charm / 可靠 ZGL(≤300点) 与不变式自检",
         "delivery": "确定性落盘 nq-gamma-YYYY-MM-DD.md/.json",
+    },
+    {
+        "phase": "美股收盘后 · 美国经济数据实值与偏差采集 (TE)",
+        "time_et": "周一至周五 17:05 ET (收盘后 1h05m)",
+        "time_bj": "次日 06:05 (冬) / 05:05 (夏)",
+        "job_id": "nas_systemd:te-calendar-sync (post_close)",
+        "data_scope": "收齐当日美国 2–3 星数据实值 Actual、超预期偏差 Surprise、前值修正 prevRev，自动与 FRED 官方值交叉核验（静默入库）",
+        "delivery": "归并主表与 calendar_digest.md，供 18:15 ET 秘书盘后复盘简报展示",
     },
     {
         "phase": "美股收盘后 · CBOE Gamma + 跨资产 + 贵金属全栈",
@@ -489,6 +506,29 @@ DELIVERY_SCHEDULE: List[Dict[str, str]] = [
         "delivery": "归档至待审体检卡与经验记忆库",
     },
 ]
+
+
+def _build_us_macro_calendar_snapshot(feeds_dir: Optional[str | Path] = None) -> Dict[str, Any]:
+    """Load compact US major economic calendar snapshot (today + upcoming high-impact + surprises)."""
+    adapter = UsMacroCalendarAdapter(feeds_dir=feeds_dir)
+    raw = adapter.load_latest()
+    if not raw.get("ok") and not raw.get("events"):
+        return {}
+    today_view = adapter.get_scoped_view(scope="today", importance="medium")
+    upcoming_view = adapter.get_scoped_view(scope="upcoming_10d", importance="high")
+    surprises_view = adapter.get_scoped_view(scope="surprises", importance="medium")
+    return {
+        "ok": bool(raw.get("ok")),
+        "status": raw.get("status"),
+        "day_et": raw.get("day_et"),
+        "slot": raw.get("slot"),
+        "fetched_at_utc": raw.get("fetched_at_utc"),
+        "today_events": (today_view.get("events") or [])[:8],
+        "upcoming_high_events": (upcoming_view.get("events") or [])[:8],
+        "recent_surprises": (surprises_view.get("events") or [])[:8],
+        "fred_conflicts": [c for c in (raw.get("fred_crosscheck") or []) if c.get("conflict")],
+        "fallback_used": bool(raw.get("fallback_used")),
+    }
 
 
 def build_executive_briefing(
@@ -595,9 +635,32 @@ def build_executive_briefing(
     cap_news = _build_capital_news_snapshot(feeds_dir)
     nq_gamma = _build_nq_gamma_snapshot(feeds_dir)
     sentinel_snap = _build_intraday_sentinel_snapshot(feeds_dir)
+    us_cal = _build_us_macro_calendar_snapshot(feeds_dir)
 
-    # Pre-Market Focus: Overnight 5-source News + Google Trends + 08:00/08:30 ET Liquidity & Calendar + Asia SGE Premium
+    # Pre-Market Focus: Overnight 5-source News + Google Trends + US Macro Calendar + 08:00/08:30 ET Liquidity + Asia SGE Premium
     if clean_edition in ("all", "pre_market"):
+        if us_cal:
+            today_evs = us_cal.get("today_events") or []
+            up_high = us_cal.get("upcoming_high_events") or []
+            if today_evs or up_high:
+                lines.append(
+                    f"\n**📅 今日美国核心经济数据雷区与预期（TE 日历 · {us_cal.get('day_et')}）：**"
+                )
+                for ev in today_evs[:5]:
+                    star = "🔴3星" if ev.get("imp") == "high" else "🟡2星"
+                    exp_s = ev.get("consensus") or ev.get("forecast") or "--"
+                    prev_s = f"{ev.get('prev') or '--'}" + (f" (原:{ev['prevRev']})" if ev.get("prevRev") else "")
+                    act_s = f" · 实值 `{ev['actual']}`" if ev.get("actual") else ""
+                    lines.append(
+                        f"- {star} `{ev.get('time_et') or ev.get('date')}` **{ev.get('title_en')}**（{ev.get('title_zh') or '-'}）：预期 `{exp_s}` · 前值 `{prev_s}`{act_s}"
+                    )
+                future_only = [e for e in up_high if e.get("date") != us_cal.get("day_et")]
+                if future_only:
+                    lines.append(
+                        "- **未来 10 日重磅预警**："
+                        + "；".join(f"`{e.get('date')}` {e.get('title_en')} (预期 {e.get('consensus') or '--'})" for e in future_only[:4])
+                    )
+
         if cap_news and cap_news.get("top_items"):
             pdf_tag = " · PDF已归档" if cap_news.get("pdf_path") else ""
             lines.append(
@@ -689,6 +752,21 @@ def build_executive_briefing(
             for ang in (pm_intel.get("new_angles") or [])[:3]:
                 lines.append(f"- 💡 {ang}")
 
+        if us_cal:
+            surprises = us_cal.get("recent_surprises") or []
+            conflicts = us_cal.get("fred_conflicts") or []
+            if surprises or conflicts:
+                lines.append(
+                    f"\n**📊 今日美国经济数据落地与超预期偏差回放（TE 日历 · {us_cal.get('day_et')}）：**"
+                )
+                for ev in surprises[:5]:
+                    rev_s = f" · {ev['prev_revision_note']}" if ev.get("prev_revision_note") else ""
+                    lines.append(
+                        f"- **{ev.get('title_en')}**（{ev.get('title_zh') or '-'}）：实值 `{ev.get('actual')}` vs 预期 `{ev.get('consensus') or '--'}` · {ev.get('surprise_label')}{rev_s}"
+                    )
+                for cf in conflicts[:3]:
+                    lines.append(f"- ⚠️ {cf.get('note')}")
+
         if sentinel_snap and sentinel_snap.get("today_alerts_count", 0) > 0:
             lines.append(
                 f"\n**🚨 盘中哨兵当日异动回放（{sentinel_snap.get('day_et')} · 共 {sentinel_snap.get('today_alerts_count')} 条，P1 紧急 {sentinel_snap.get('today_p1_count')} 条）：**"
@@ -717,6 +795,7 @@ def build_executive_briefing(
         "capital_news_snapshot": cap_news,
         "nq_gamma_snapshot": nq_gamma,
         "intraday_sentinel_snapshot": sentinel_snap,
+        "us_macro_calendar_snapshot": us_cal,
         "recent_lessons": [
             {"symbol": ls.symbol, "lesson_type": ls.lesson_type, "lesson_text": ls.lesson_text}
             for ls in recent_lessons

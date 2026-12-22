@@ -9,6 +9,7 @@ from app.risk_company.data_providers.adapters.mirofish import MiroFishAdapter
 from app.risk_company.data_providers.adapters.multi_resonance import MultiResonanceAdapter
 from app.risk_company.data_providers.adapters.nq_gamma_brief import NqGammaBriefAdapter
 from app.risk_company.data_providers.adapters.pm_intel_feeds import PmIntelFeedsAdapter
+from app.risk_company.data_providers.adapters.us_macro_calendar import UsMacroCalendarAdapter
 from app.risk_company.data_providers.adapters.worldmonitor import WorldMonitorAdapter
 
 __all__ = [
@@ -22,6 +23,7 @@ __all__ = [
     "CapitalMarketNewsAdapter",
     "NqGammaBriefAdapter",
     "IntradaySentinelAdapter",
+    "UsMacroCalendarAdapter",
     "WorldMonitorAdapter",
     "MiroFishAdapter",
 ]

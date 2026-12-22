@@ -45,6 +45,7 @@ from app.risk_company.data_providers.adapters.nq_gamma_brief import (
     NIUBI_UA,
     ZGL_RELIABLE_MAX_DIST,
 )
+from app.risk_company.data_providers.adapters.us_macro_calendar import UsMacroCalendarAdapter
 from app.risk_company.data_providers.adapters.worldmonitor import WORLDMONITOR_ADAPTER
 
 logger = logging.getLogger(__name__)
@@ -618,6 +619,17 @@ class IntradaySentinelAdapter(ExternalFeedAdapter):
         # Apply 30-min cooldown deduplication
         emitted_alerts, suppressed_count = self._apply_cooldown(raw_alerts, state, now_u)
         emitted_alerts.sort(key=lambda x: (0 if x.get("severity") == "P1" else 1, x.get("timestamp_utc") or ""), reverse=False)
+
+        # Attach nearby US macro calendar window context (±30 min) for clean causal attribution
+        nearby_macro = UsMacroCalendarAdapter(feeds_dir=self.feeds_dir).find_nearby_macro_events(
+            now_utc=now_u,
+            window_minutes=30,
+            min_importance="medium",
+        )
+        if nearby_macro and emitted_alerts:
+            for al in emitted_alerts:
+                al["macro_window_context"] = nearby_macro[:3]
+
         p1_alerts = [a for a in emitted_alerts if a.get("severity") == "P1"]
         p2_alerts = [a for a in emitted_alerts if a.get("severity") == "P2"]
 
@@ -654,6 +666,7 @@ class IntradaySentinelAdapter(ExternalFeedAdapter):
             "new_p2_count": len(p2_alerts),
             "suppressed_by_cooldown": suppressed_count,
             "new_alerts": emitted_alerts,
+            "nearby_macro_events": nearby_macro[:5],
             "today_alerts_count": len(day_history),
             "today_p1_count": sum(1 for a in day_history if a.get("severity") == "P1"),
             "today_alerts": day_history[-25:],

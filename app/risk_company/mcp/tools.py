@@ -1,4 +1,4 @@
-"""22 deterministic MCP tools exposing the Solo AI Risk Desk v7.0 kernel to Qoder CN & MCP clients."""
+"""23 deterministic MCP tools exposing the Solo AI Risk Desk v7.0 kernel to Qoder CN & MCP clients."""
 from __future__ import annotations
 
 import asyncio
@@ -27,6 +27,7 @@ from app.risk_company.data_providers.adapters.mirofish import MIROFISH_ADAPTER
 from app.risk_company.data_providers.adapters.multi_resonance import MULTI_RESONANCE_ADAPTER
 from app.risk_company.data_providers.adapters.nq_gamma_brief import NqGammaBriefAdapter
 from app.risk_company.data_providers.adapters.pm_intel_feeds import PmIntelFeedsAdapter
+from app.risk_company.data_providers.adapters.us_macro_calendar import UsMacroCalendarAdapter
 from app.risk_company.data_providers.adapters.worldmonitor import WORLDMONITOR_ADAPTER
 from app.risk_company.data_providers.provider import UserFeedDataProvider
 from app.risk_company.data_providers.schemas import AssetClass, HorizonTag, validate_safe_symbol
@@ -399,6 +400,36 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "description": "按告警级别过滤（P1 紧急 / P2 关注 / all 全部）",
                 },
                 "limit": {"type": "integer", "default": 15, "minimum": 1, "maximum": 50},
+            },
+        },
+    },
+    {
+        "name": "risk_get_us_macro_calendar",
+        "description": "（专供首席执行秘书、宏观地缘官、贵金属结构官、微结构择时官）获取 TradingEconomics 美国主要经济数据监测日历（工作日 08:00 ET 盘前排期与预期 + 17:05 ET 收市后实值、超预期偏差 Surprise、前值修正 prevRev 与官方 FRED 冲突仲裁；冲突时一律以 FRED/官方为准）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "scope": {
+                    "type": "string",
+                    "enum": ["today", "upcoming_10d", "surprises", "all"],
+                    "default": "today",
+                    "description": "today=当日排期与已落地实值；upcoming_10d=未来10-14日高危数据与一致预期；surprises=已落地超预期偏差与前值修正；all=全量过滤视图",
+                },
+                "importance": {
+                    "type": "string",
+                    "enum": ["high", "medium", "all"],
+                    "default": "medium",
+                    "description": "最低重要度过滤：high=仅3星核心；medium=2-3星（默认）；all=含1星",
+                },
+                "as_of_date": {
+                    "type": "string",
+                    "description": "可选基准日 YYYY-MM-DD（默认取最新采集的美东交易日）",
+                },
+                "include_fred_crosscheck": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "是否附带官方 FRED 序列交叉核验与冲突清单",
+                },
             },
         },
     },
@@ -1205,6 +1236,16 @@ def _tool_get_intraday_sentinel(args: Dict[str, Any], db: Session, runner: Any) 
     }
 
 
+def _tool_get_us_macro_calendar(args: Dict[str, Any], db: Session, runner: Any) -> Dict[str, Any]:
+    adapter = UsMacroCalendarAdapter(feeds_dir=_get_feeds_dir(runner))
+    return adapter.get_scoped_view(
+        scope=str(args.get("scope") or "today"),
+        importance=str(args.get("importance") or "medium"),
+        as_of_date=args.get("as_of_date"),
+        include_fred_crosscheck=bool(args.get("include_fred_crosscheck", True)),
+    )
+
+
 _HANDLERS = {
     "risk_get_briefing": _tool_get_briefing,
     "risk_manage_watchlist": _tool_manage_watchlist,
@@ -1228,11 +1269,12 @@ _HANDLERS = {
     "risk_get_capital_market_news": _tool_get_capital_market_news,
     "risk_get_nq_gamma_brief": _tool_get_nq_gamma_brief,
     "risk_get_intraday_sentinel": _tool_get_intraday_sentinel,
+    "risk_get_us_macro_calendar": _tool_get_us_macro_calendar,
 }
 
 
 def dispatch_tool_call(name: str, arguments: Dict[str, Any], db: Session, runner: Any = None) -> Dict[str, Any]:
-    """Execute one of the 22 deterministic MCP tools and return a JSON-serializable dict."""
+    """Execute one of the 23 deterministic MCP tools and return a JSON-serializable dict."""
     handler = _HANDLERS.get(name)
     if handler is None:
         raise KeyError(f"Unknown MCP tool: {name}")
