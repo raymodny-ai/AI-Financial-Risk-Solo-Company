@@ -12,10 +12,11 @@ from sqlalchemy.orm import sessionmaker
 
 from app.core.config import settings
 from app.models.database import SessionLocal
-from app.risk_company.agents.secretary import deliver_scheduled_briefing
+from app.risk_company.agents.secretary import deliver_scheduled_briefing, notify_intraday_p1_alerts
 from app.risk_company.data_providers.adapters.capital_market_news import CapitalMarketNewsAdapter
 from app.risk_company.data_providers.adapters.daily_macro_brief import DailyMacroBriefAdapter
 from app.risk_company.data_providers.adapters.google_trends import GoogleTrendsFinanceAdapter
+from app.risk_company.data_providers.adapters.intraday_sentinel import IntradaySentinelAdapter, is_us_rth_window
 from app.risk_company.data_providers.adapters.nq_gamma_brief import NqGammaBriefAdapter
 from app.risk_company.data_providers.adapters.pm_intel_feeds import PmIntelFeedsAdapter
 from app.risk_company.data_providers.provider import UserFeedDataProvider
@@ -164,6 +165,38 @@ class RiskScheduler:
         except Exception as exc:
             logger.warning("[Pre-Market 08:45 ET] Secretary delivery failed: %s", exc)
 
+    def _job_intraday_market_sentinel(self) -> None:
+        """Zero-LLM Mon-Fri 09:30-16:00 ET every 20 minutes: Yahoo 5m + NQ 0DTE live + 5 breaking news wires."""
+        if not is_us_rth_window():
+            return
+        logger.info("Scheduled job [Intraday Sentinel 20m]: running silent US RTH patrol...")
+        try:
+            with self.session_factory() as db:
+                wl_rows = db.query(WatchlistItem).filter_by(enabled=True).all()
+                wl_payload = [
+                    {
+                        "symbol": w.symbol,
+                        "display_name": w.display_name,
+                        "asset_class": w.asset_class,
+                        "is_holding": bool(w.is_holding),
+                    }
+                    for w in wl_rows
+                ]
+            res = IntradaySentinelAdapter(feeds_dir=self.runner.feeds_dir).patrol_now(watchlist_items=wl_payload)
+            logger.info(
+                "[Intraday Sentinel] ok=%s quotes=%s new_alerts=%s (P1=%s) suppressed=%s",
+                res.get("ok"),
+                res.get("quotes_count"),
+                res.get("new_alerts_count"),
+                res.get("new_p1_count"),
+                res.get("suppressed_by_cooldown"),
+            )
+            if res.get("new_p1_count", 0) > 0:
+                with self.session_factory() as db:
+                    notify_intraday_p1_alerts(db, res)
+        except Exception as exc:
+            logger.warning("[Intraday Sentinel] patrol failed: %s", exc)
+
     def _job_daily_nq_gamma_brief_sync(self) -> None:
         """Zero-LLM Mon-Fri 17:00 America/New_York (1h post-close): NQ 0DTE 780-frame gamma/vanna/charm/ZGL sync."""
         logger.info("Scheduled job [Post-Close 17:00 ET]: running NQ 0DTE gamma brief deterministic sync...")
@@ -261,6 +294,13 @@ class RiskScheduler:
             self._job_secretary_premarket_delivery,
             CronTrigger(day_of_week="mon-fri", hour=8, minute=45, timezone=ZoneInfo("America/New_York")),
             id="secretary_premarket_delivery",
+            replace_existing=True,
+        )
+        # === Intraday RTH Sentinel (Mon-Fri 09:30-16:00 ET every 20 minutes: :10, :30, :50; 09:10 auto-skipped by RTH check) ===
+        self.scheduler.add_job(
+            self._job_intraday_market_sentinel,
+            CronTrigger(day_of_week="mon-fri", hour="9-15", minute="10,30,50", timezone=ZoneInfo("America/New_York")),
+            id="intraday_market_sentinel",
             replace_existing=True,
         )
         # === Post-Close Chain (17:00 NQ 0DTE -> 17:15 CBOE+FRED+PM -> 18:00 Radar -> 18:15 Secretary Post-Close Delivery) ===

@@ -1,4 +1,4 @@
-"""21 deterministic MCP tools exposing the Solo AI Risk Desk v7.0 kernel to Qoder CN & MCP clients."""
+"""22 deterministic MCP tools exposing the Solo AI Risk Desk v7.0 kernel to Qoder CN & MCP clients."""
 from __future__ import annotations
 
 import asyncio
@@ -22,6 +22,7 @@ from app.risk_company.agents.secretary import build_executive_briefing
 from app.risk_company.data_providers.adapters.capital_market_news import CapitalMarketNewsAdapter
 from app.risk_company.data_providers.adapters.daily_macro_brief import DailyMacroBriefAdapter
 from app.risk_company.data_providers.adapters.google_trends import GoogleTrendsFinanceAdapter
+from app.risk_company.data_providers.adapters.intraday_sentinel import IntradaySentinelAdapter
 from app.risk_company.data_providers.adapters.mirofish import MIROFISH_ADAPTER
 from app.risk_company.data_providers.adapters.multi_resonance import MULTI_RESONANCE_ADAPTER
 from app.risk_company.data_providers.adapters.nq_gamma_brief import NqGammaBriefAdapter
@@ -377,6 +378,27 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "default": False,
                     "description": "是否附带完整中文数据骨架 Markdown 原文（默认 false 仅返回紧凑指标与 15 行摘要）",
                 },
+            },
+        },
+    },
+    {
+        "name": "risk_get_intraday_sentinel",
+        "description": "（0.5 号位 · 盘中异动哨兵，20 分钟 RTH 静默巡逻）查询或即时触发一次美股盘中巡逻：Yahoo 5m 实时行情脉冲（全观察池+SPY/QQQ/GLD/SLV/VIX/DXY/原油/金银）、niubitrader NQ 0DTE 盘中 Gamma 翻转、以及新浪7×24/fx678/InvestingLive/Kitco/WorldMonitor 去重突发快讯与 P1/P2 告警。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "refresh": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "是否立即联网执行一次完整盘中巡逻（耗时约 3–6 秒）",
+                },
+                "severity": {
+                    "type": "string",
+                    "enum": ["all", "P1", "P2"],
+                    "default": "all",
+                    "description": "按告警级别过滤（P1 紧急 / P2 关注 / all 全部）",
+                },
+                "limit": {"type": "integer", "default": 15, "minimum": 1, "maximum": 50},
             },
         },
     },
@@ -1139,6 +1161,50 @@ def _tool_get_nq_gamma_brief(args: Dict[str, Any], db: Session, runner: Any) -> 
     return out
 
 
+def _tool_get_intraday_sentinel(args: Dict[str, Any], db: Session, runner: Any) -> Dict[str, Any]:
+    adapter = IntradaySentinelAdapter(feeds_dir=_get_feeds_dir(runner))
+    refresh = bool(args.get("refresh", False))
+    sev_filter = str(args.get("severity") or "all").strip().upper()
+    limit = max(1, min(50, int(args.get("limit") or 15)))
+
+    data = adapter.load_latest()
+    if refresh or not data.get("ok"):
+        wl_rows = db.query(WatchlistItem).filter_by(enabled=True).all()
+        wl_payload = [
+            {
+                "symbol": w.symbol,
+                "display_name": w.display_name,
+                "asset_class": w.asset_class,
+                "is_holding": bool(w.is_holding),
+            }
+            for w in wl_rows
+        ]
+        data = adapter.patrol_now(watchlist_items=wl_payload)
+
+    today_alerts = list(data.get("today_alerts") or [])
+    if sev_filter in ("P1", "P2"):
+        today_alerts = [a for a in today_alerts if str(a.get("severity") or "").upper() == sev_filter]
+
+    return {
+        "ok": bool(data.get("ok")),
+        "day_et": data.get("day_et"),
+        "patrol_time_et": data.get("patrol_time_et"),
+        "in_rth_window": data.get("in_rth_window"),
+        "interval_minutes": data.get("interval_minutes", 20),
+        "quotes_count": data.get("quotes_count", 0),
+        "quotes": data.get("quotes") or {},
+        "nq_0dte_live": data.get("nq_0dte_live") or {},
+        "news_sources_ok": data.get("news_sources_ok") or [],
+        "new_alerts_count": data.get("new_alerts_count", 0),
+        "new_p1_count": data.get("new_p1_count", 0),
+        "today_alerts_count": data.get("today_alerts_count", 0),
+        "today_p1_count": data.get("today_p1_count", 0),
+        "matched_alerts_count": len(today_alerts),
+        "alerts": today_alerts[-limit:],
+        "error": data.get("error"),
+    }
+
+
 _HANDLERS = {
     "risk_get_briefing": _tool_get_briefing,
     "risk_manage_watchlist": _tool_manage_watchlist,
@@ -1161,11 +1227,12 @@ _HANDLERS = {
     "risk_get_daily_macro_brief": _tool_get_daily_macro_brief,
     "risk_get_capital_market_news": _tool_get_capital_market_news,
     "risk_get_nq_gamma_brief": _tool_get_nq_gamma_brief,
+    "risk_get_intraday_sentinel": _tool_get_intraday_sentinel,
 }
 
 
 def dispatch_tool_call(name: str, arguments: Dict[str, Any], db: Session, runner: Any = None) -> Dict[str, Any]:
-    """Execute one of the 21 deterministic MCP tools and return a JSON-serializable dict."""
+    """Execute one of the 22 deterministic MCP tools and return a JSON-serializable dict."""
     handler = _HANDLERS.get(name)
     if handler is None:
         raise KeyError(f"Unknown MCP tool: {name}")

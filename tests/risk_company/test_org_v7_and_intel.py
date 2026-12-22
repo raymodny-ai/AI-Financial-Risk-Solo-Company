@@ -1027,6 +1027,197 @@ def test_nq_gamma_brief_adapter_invariants_redlines_mcp_and_secretary(tmp_path, 
         fastapi_app.dependency_overrides.clear()
 
 
+@respx.mock
+def test_intraday_sentinel_3pillars_flip_dedupe_cooldown_mcp_and_p1_notify(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    from fastapi.testclient import TestClient
+
+    from app.core.config import settings
+    from app.models.database import Base, get_db
+    from app.risk_company.agents.secretary import build_executive_briefing, notify_intraday_p1_alerts
+    from app.risk_company.data_providers.adapters.capital_market_news import (
+        FX678_KX_URL,
+        INVESTINGLIVE_RSS_URL,
+        KITCO_NEWS_URL,
+        SINA_7X24_URL,
+    )
+    from app.risk_company.data_providers.adapters.intraday_sentinel import (
+        IntradaySentinelAdapter,
+        is_us_rth_window,
+    )
+    from app.risk_company.data_providers.adapters.nq_gamma_brief import NIUBI_SNAPSHOT_URL
+    from app.risk_company.llm.router import LLMRouter
+    from app.risk_company.models import SecretaryMessage
+    from app.risk_company.orchestrator.runner import RiskWorkflowRunner
+    from main import app as fastapi_app
+
+    # 1. RTH window check (Tue 10:30 ET = 15:30Z -> True; Tue 09:10 ET = 14:10Z -> False; Sat -> False)
+    rth_t = datetime(2026, 12, 22, 15, 30, 0, tzinfo=timezone.utc)
+    assert is_us_rth_window(rth_t) is True
+    assert is_us_rth_window(datetime(2026, 12, 22, 14, 10, 0, tzinfo=timezone.utc)) is False
+    assert is_us_rth_window(datetime(2026, 12, 26, 16, 0, 0, tzinfo=timezone.utc)) is False
+
+    # 2. Mock Yahoo 5m (GLD -3.2% P1 shock, ^VIX +10% P2 surge, others flat)
+    def _yh_mock(request):
+        sym = request.url.path.split("/")[-1]
+        if sym == "GLD":
+            closes = [330.0, 329.0, 327.0, 324.0, 320.5]
+            prev, cur = 331.29, 320.5
+        elif sym in ("%5EVIX", "^VIX"):
+            closes = [21.0, 21.5, 22.0, 22.5, 23.2]
+            prev, cur = 21.0, 23.2
+        else:
+            closes = [100.0, 100.1, 100.2, 100.1, 100.2]
+            prev, cur = 100.0, 100.2
+        return httpx.Response(
+            200,
+            json={
+                "chart": {
+                    "result": [
+                        {
+                            "meta": {
+                                "regularMarketPrice": cur,
+                                "chartPreviousClose": prev,
+                                "regularMarketTime": int(rth_t.timestamp()),
+                            },
+                            "indicators": {"quote": [{"close": closes}]},
+                        }
+                    ]
+                }
+            },
+        )
+
+    respx.get(url__startswith="https://query1.finance.yahoo.com/v8/finance/chart/").mock(side_effect=_yh_mock)
+
+    # Mock NQ 0DTE snapshot: patrol 1 positive_gamma -> patrol 2 flips to negative_gamma!
+    nq_calls = {"n": 0}
+
+    def _nq_mock(request):
+        nq_calls["n"] += 1
+        if nq_calls["n"] == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "input_as_of": "2026-12-22T15:30:00Z",
+                    "current_forward": 27800.0,
+                    "atm_iv": 0.22,
+                    "gamma": {"net_usd_per_1pct": 5_000_000.0},
+                    "regime": {"label": "positive_gamma"},
+                    "zgl": {"baseline_selected_root": 27720.0},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "input_as_of": "2026-12-22T15:50:00Z",
+                "current_forward": 27700.0,
+                "atm_iv": 0.25,
+                "gamma": {"net_usd_per_1pct": -18_000_000.0},
+                "regime": {"label": "negative_gamma"},
+                "zgl": {"baseline_selected_root": 27720.0},
+            },
+        )
+
+    respx.get(NIUBI_SNAPSHOT_URL).mock(side_effect=_nq_mock)
+
+    # Mock breaking news wires
+    bj_fmt = (rth_t + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M:%S")
+    respx.get(SINA_7X24_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "result": {
+                    "data": {
+                        "feed": {
+                            "list": [
+                                {
+                                    "rich_text": "【突发】霍尔木兹海峡航运紧张升级，国际原油短线飙升。",
+                                    "create_time": bj_fmt,
+                                    "docurl": "https://finance.sina.com.cn/7x24/hormuz",
+                                }
+                            ]
+                        }
+                    }
+                }
+            },
+        )
+    )
+    respx.get(FX678_KX_URL).mock(return_value=httpx.Response(200, text="<html></html>"))
+    respx.get(INVESTINGLIVE_RSS_URL).mock(return_value=httpx.Response(200, text="<rss><channel></channel></rss>"))
+    respx.get(KITCO_NEWS_URL).mock(return_value=httpx.Response(200, text="<html></html>"))
+
+    feeds = tmp_path / "feeds"
+    adapter = IntradaySentinelAdapter(feeds_dir=feeds, cooldown_minutes=30)
+
+    # Patrol #1: emits GLD P1 shock + VIX P2 + Hormuz P1 breaking news
+    p1 = adapter.patrol_now(
+        watchlist_items=[{"symbol": "GLD", "display_name": "黄金ETF", "asset_class": "PM_ETF", "is_holding": True}],
+        now_utc=rth_t,
+        include_worldmonitor=False,
+    )
+    assert p1["ok"] is True
+    assert p1["new_p1_count"] >= 2
+    assert any(a["symbol"] == "GLD" and a["severity"] == "P1" for a in p1["new_alerts"])
+    assert any(a["category"] == "breaking_news" and a["severity"] == "P1" for a in p1["new_alerts"])
+
+    # Patrol #2 (+20 min, inside 30m cooldown): GLD/VIX/Hormuz suppressed, NEW NQ positive->negative P1 flip fires!
+    p2 = adapter.patrol_now(
+        watchlist_items=[{"symbol": "GLD", "display_name": "黄金ETF", "asset_class": "PM_ETF", "is_holding": True}],
+        now_utc=rth_t + timedelta(minutes=20),
+        include_worldmonitor=False,
+    )
+    assert p2["suppressed_by_cooldown"] >= 2
+    assert any(a["category"] == "nq_0dte_gamma" and a["severity"] == "P1" and "翻转" in a["title"] for a in p2["new_alerts"])
+    # Hormuz news deduplicated by seen_news so NOT re-emitted
+    assert not any(a["category"] == "breaking_news" for a in p2["new_alerts"])
+
+    # 3. Verify MCP #22 tool + P1 Secretary notification + Briefing snapshot
+    db_path = tmp_path / "sentinel_mcp.db"
+    engine = create_engine(f"sqlite:///{db_path}", connect_args={"check_same_thread": False})
+    import app.risk_company.models  # noqa: F401
+    Base.metadata.create_all(bind=engine)
+    SessionLocal = sessionmaker(bind=engine)
+
+    def _override_db():
+        db = SessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    monkeypatch.setattr(settings, "mcp_allow_lan_no_auth", True)
+    monkeypatch.setattr(settings, "user_feeds_dir", str(feeds))
+    fastapi_app.dependency_overrides[get_db] = _override_db
+    fastapi_app.state.risk_runner = RiskWorkflowRunner(SessionLocal, feeds, LLMRouter(provider="none"))
+    try:
+        client = TestClient(fastapi_app)
+        r = client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "risk_get_intraday_sentinel", "arguments": {"severity": "P1", "refresh": False}},
+            },
+        )
+        assert r.status_code == 200
+        payload = json.loads(r.json()["result"]["content"][0]["text"])
+        assert payload["ok"] is True
+        assert payload["today_p1_count"] >= 3
+        assert all(a["severity"] == "P1" for a in payload["alerts"])
+
+        with SessionLocal() as db:
+            nres = notify_intraday_p1_alerts(db, p2)
+            assert nres["notified"] is True and nres["count"] >= 1
+            assert db.query(SecretaryMessage).count() == 1
+            brief = build_executive_briefing(db, edition="post_close", feeds_dir=feeds)
+            assert brief["intraday_sentinel_snapshot"]["today_p1_count"] >= 3
+            assert "盘中哨兵当日异动回放" in brief["summary_markdown"]
+    finally:
+        fastapi_app.dependency_overrides.clear()
+
+
+
 
 
 

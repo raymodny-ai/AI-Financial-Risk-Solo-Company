@@ -19,6 +19,7 @@ from app.core.config import settings
 from app.risk_company.data_providers.adapters.capital_market_news import CapitalMarketNewsAdapter
 from app.risk_company.data_providers.adapters.daily_macro_brief import DailyMacroBriefAdapter
 from app.risk_company.data_providers.adapters.google_trends import GoogleTrendsFinanceAdapter
+from app.risk_company.data_providers.adapters.intraday_sentinel import IntradaySentinelAdapter
 from app.risk_company.data_providers.adapters.nq_gamma_brief import NqGammaBriefAdapter
 from app.risk_company.data_providers.adapters.pm_intel_feeds import PmIntelFeedsAdapter
 from app.risk_company.data_providers.provider import UserFeedDataProvider
@@ -355,6 +356,57 @@ def _build_nq_gamma_snapshot(feeds_dir: Optional[str | Path] = None) -> Dict[str
     }
 
 
+def _build_intraday_sentinel_snapshot(feeds_dir: Optional[str | Path] = None) -> Dict[str, Any]:
+    """Load compact Intraday Market Sentinel summary (latest 20-min RTH patrol)."""
+    adapter = IntradaySentinelAdapter(feeds_dir=feeds_dir)
+    latest = adapter.load_latest()
+    if not latest or not latest.get("ok"):
+        return {}
+    return {
+        "day_et": latest.get("day_et"),
+        "patrol_time_et": latest.get("patrol_time_et"),
+        "today_alerts_count": latest.get("today_alerts_count", 0),
+        "today_p1_count": latest.get("today_p1_count", 0),
+        "nq_0dte_live": latest.get("nq_0dte_live") or {},
+        "recent_alerts": (latest.get("today_alerts") or [])[-5:],
+    }
+
+
+def notify_intraday_p1_alerts(db: Session, snapshot: Dict[str, Any]) -> Dict[str, Any]:
+    """Persist P1 intraday alerts to SecretaryMessage and push via configured IM channels."""
+    p1_list = [a for a in (snapshot.get("new_alerts") or []) if a.get("severity") == "P1"]
+    if not p1_list:
+        return {"notified": False, "count": 0}
+    lines = [
+        f"🚨 **0.5 号位盘中异动哨兵 · P1 紧急警报（{snapshot.get('patrol_time_et', '')}）**",
+    ]
+    for al in p1_list[:6]:
+        lines.append(f"- 🔴 **[{al.get('symbol')}] {al.get('title')}** — {al.get('detail')}")
+    md = "\n".join(lines)
+    push_res = dispatch_event_notification(
+        db,
+        "intraday_alert",
+        f"🚨 盘中哨兵 P1 紧急警报 ({len(p1_list)} 项)",
+        md,
+    )
+    db.add(
+        SecretaryMessage(
+            role="assistant",
+            content=md,
+            actions_taken=[
+                {
+                    "tool": "intraday_sentinel_p1",
+                    "status": "ok",
+                    "detail": f"p1_count={len(p1_list)}, im_pushed={bool(push_res)}",
+                }
+            ],
+            guardrail_triggered=False,
+        )
+    )
+    db.commit()
+    return {"notified": True, "count": len(p1_list), "im_dispatched": bool(push_res)}
+
+
 DELIVERY_SCHEDULE: List[Dict[str, str]] = [
     {
         "phase": "亚盘早间预热",
@@ -379,6 +431,14 @@ DELIVERY_SCHEDULE: List[Dict[str, str]] = [
         "job_id": "secretary_premarket_delivery",
         "data_scope": "补刷 08:30 ET 当日美国宏观发布(CPI/PCE/非农/初请) + 今日国债拍卖/缴款窗口 + 隔夜 5 源新闻 + 热搜 + 亚盘 SGE 溢价 + 待审批门禁",
         "delivery": "自动归档 pre_market_YYYY-MM-DD.md + 写入秘书台记录 + 若配 IM 通道则自动推送",
+    },
+    {
+        "phase": "美股盘中 · 0.5 号位异动与突发新闻哨兵",
+        "time_et": "周一至周五 09:30–16:00 ET 每 20 分钟",
+        "time_bj": "22:30–次日 05:00 (冬) / 21:30–04:00 (夏)",
+        "job_id": "intraday_market_sentinel",
+        "data_scope": "Yahoo 5m 盘中实时脉冲 + niubitrader NQ 0DTE 盘中 Gamma 翻转 + 新浪7×24/fx678/InvestingLive/Kitco/WorldMonitor 去重突发快讯（30 分钟防刷屏冷却）",
+        "delivery": "零 LLM 静默巡逻；P2 记档备查，P1 紧急警报立即写入秘书台并推送 IM",
     },
     {
         "phase": "美股收盘后 · NQ 0DTE 盘中结构",
@@ -534,6 +594,7 @@ def build_executive_briefing(
     macro_brief = _build_daily_macro_brief_snapshot(feeds_dir)
     cap_news = _build_capital_news_snapshot(feeds_dir)
     nq_gamma = _build_nq_gamma_snapshot(feeds_dir)
+    sentinel_snap = _build_intraday_sentinel_snapshot(feeds_dir)
 
     # Pre-Market Focus: Overnight 5-source News + Google Trends + 08:00/08:30 ET Liquidity & Calendar + Asia SGE Premium
     if clean_edition in ("all", "pre_market"):
@@ -628,6 +689,14 @@ def build_executive_briefing(
             for ang in (pm_intel.get("new_angles") or [])[:3]:
                 lines.append(f"- 💡 {ang}")
 
+        if sentinel_snap and sentinel_snap.get("today_alerts_count", 0) > 0:
+            lines.append(
+                f"\n**🚨 盘中哨兵当日异动回放（{sentinel_snap.get('day_et')} · 共 {sentinel_snap.get('today_alerts_count')} 条，P1 紧急 {sentinel_snap.get('today_p1_count')} 条）：**"
+            )
+            for al in (sentinel_snap.get("recent_alerts") or [])[-4:]:
+                ic = "🔴" if al.get("severity") == "P1" else "🟡"
+                lines.append(f"- {ic} `[{al.get('symbol')}]` {al.get('title')}")
+
     return {
         "edition": clean_edition,
         "counts": {
@@ -647,6 +716,7 @@ def build_executive_briefing(
         "daily_macro_brief_snapshot": macro_brief,
         "capital_news_snapshot": cap_news,
         "nq_gamma_snapshot": nq_gamma,
+        "intraday_sentinel_snapshot": sentinel_snap,
         "recent_lessons": [
             {"symbol": ls.symbol, "lesson_type": ls.lesson_type, "lesson_text": ls.lesson_text}
             for ls in recent_lessons
@@ -966,6 +1036,45 @@ async def handle_secretary_chat(
             reply_parts.append("\n".join(nq_lines))
         else:
             reply_parts.append(f"⚠️ NQ Gamma 简报获取异常（{nq_data.get('fatal') or nq_data.get('error')}）。")
+
+    # 2a-sentinel. Secretary default ownership: 0.5 Intraday Market Sentinel (20-min RTH patrol)
+    if any(k in clean_msg for k in ("盘中异动", "盘中哨兵", "盘中巡逻", "盯盘", "突发异动")):
+        feeds_dir = getattr(runner, "feeds_dir", None) or settings.user_feeds_dir
+        wl_rows = db.query(WatchlistItem).filter_by(enabled=True).all()
+        wl_payload = [
+            {"symbol": w.symbol, "display_name": w.display_name, "asset_class": w.asset_class, "is_holding": bool(w.is_holding)}
+            for w in wl_rows
+        ]
+        s_adapter = IntradaySentinelAdapter(feeds_dir=feeds_dir)
+        force_s = any(k in clean_msg for k in ("巡逻", "刷新", "立即", "查一下", "盯盘")) or not (s_adapter.reports_dir / "latest.json").exists()
+        s_res = await asyncio.to_thread(s_adapter.patrol_now, wl_payload) if force_s else s_adapter.load_latest()
+        actions.append(
+            {
+                "tool": "intraday_sentinel",
+                "status": "ok" if s_res.get("ok") else "error",
+                "detail": f"quotes={s_res.get('quotes_count', 0)}, new_alerts={s_res.get('new_alerts_count', 0)}",
+            }
+        )
+        if s_res.get("ok"):
+            s_lines = [
+                f"🚨 **0.5 号位盘中异动哨兵（{s_res.get('patrol_time_et')} · 20 分钟巡逻周期）**",
+                f"- 实时行情覆盖 `{s_res.get('quotes_count', 0)}` 标的 · 突发快讯源 `{', '.join(s_res.get('news_sources_ok') or [])}` · 当日累计告警 `{s_res.get('today_alerts_count', 0)}` 条（P1 紧急 `{s_res.get('today_p1_count', 0)}` 条）。",
+            ]
+            nq_l = s_res.get("nq_0dte_live") or {}
+            if nq_l.get("available"):
+                s_lines.append(
+                    f"- ⚡ **NQ 0DTE 盘中实时帧**（独立口径）：fwd `{nq_l.get('current_forward')}` · 净 Gamma `{float(nq_l.get('net_gamma_usd') or 0)/1e6:+.2f}M` · 状态 `{nq_l.get('regime')}`"
+                )
+            alerts_show = (s_res.get("today_alerts") or [])[-6:]
+            if alerts_show:
+                for al in alerts_show:
+                    ic = "🔴" if al.get("severity") == "P1" else "🟡"
+                    s_lines.append(f"- {ic} `[{al.get('symbol')}]` **{al.get('title')}** — {al.get('detail')}")
+            else:
+                s_lines.append("- ✅ 盘中平稳，当前无触发硬阈值的异常波动或黑天鹅突发新闻。")
+            reply_parts.append("\n".join(s_lines))
+        else:
+            reply_parts.append(f"⚠️ 盘中哨兵暂未获取到有效数据（{s_res.get('error')}）。")
 
     # 2b. Fetch online market data
     if any(k in clean_msg for k in ("拉取行情", "拉行情", "更新行情", "更新数据", "拉取")) and symbols:
