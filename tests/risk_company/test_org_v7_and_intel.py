@@ -1217,6 +1217,68 @@ def test_intraday_sentinel_3pillars_flip_dedupe_cooldown_mcp_and_p1_notify(tmp_p
         fastapi_app.dependency_overrides.clear()
 
 
+def test_qoder_10_agent_team_zero_trust_permission_matrix():
+    """Verify all 10 Qoder custom agents have valid YAML frontmatter & strict zero-trust tool isolation."""
+    from pathlib import Path
+    import yaml
+
+    agents_dir = Path(__file__).resolve().parents[2] / ".qoder" / "agents"
+    expected_names = {
+        "秘书",
+        "美股基本面官",
+        "ETF结构官",
+        "贵金属结构官",
+        "微结构择时官",
+        "宏观地缘官",
+        "舆情推演官",
+        "多方立论官",
+        "空方红队官",
+        "合规溯源官",
+    }
+    found = {}
+    for md_path in sorted(agents_dir.glob("*.md")):
+        raw = md_path.read_text(encoding="utf-8")
+        assert raw.startswith("---\n"), f"{md_path.name} missing YAML frontmatter"
+        parts = raw.split("---", 2)
+        assert len(parts) == 3, f"{md_path.name} malformed YAML frontmatter"
+        meta = yaml.safe_load(parts[1])
+        assert meta["name"] == md_path.stem
+        found[meta["name"]] = meta
+
+    assert set(found.keys()) == expected_names
+
+    # 1. Zero-Trust Universal Lock: ALL 10 agents MUST physically block Write, Edit, Bash, risk_submit_decision
+    universal_blocked = {"Write", "Edit", "Bash", "mcp__solo-ai-risk-desk__risk_submit_decision"}
+    for name, meta in found.items():
+        tools = set(meta.get("tools") or [])
+        disallowed = set(meta.get("disallowedTools") or [])
+        assert universal_blocked.issubset(disallowed), f"{name} missing universal disallowedTools"
+        assert tools.isdisjoint(universal_blocked), f"{name} illegally allows blocked tool"
+
+    # 2. Strict per-seat capability boundaries
+    assert found["多方立论官"]["tools"] == []
+    assert found["多方立论官"]["mcpServers"] == []
+    assert set(found["空方红队官"]["tools"]) == {"mcp__solo-ai-risk-desk__risk_get_lessons"}
+
+    # Only 舆情推演官 holds MiroFish submit permission
+    mirofish_holders = [n for n, m in found.items() if "mcp__solo-ai-risk-desk__risk_mirofish_submit_sim" in (m.get("tools") or [])]
+    assert mirofish_holders == ["舆情推演官"]
+
+    # Only 合规溯源官 holds risk_save_card & risk_verify_provenance
+    save_holders = [n for n, m in found.items() if "mcp__solo-ai-risk-desk__risk_save_card" in (m.get("tools") or [])]
+    verify_holders = [n for n, m in found.items() if "mcp__solo-ai-risk-desk__risk_verify_provenance" in (m.get("tools") or [])]
+    assert save_holders == ["合规溯源官"]
+    assert verify_holders == ["合规溯源官"]
+
+    # Fundamentals & ETF seats MUST NOT have 8524 or options tools
+    for seat in ("美股基本面官", "ETF结构官"):
+        t = set(found[seat]["tools"])
+        assert "mcp__solo-ai-risk-desk__risk_get_8524_slice" not in t
+        assert "mcp__solo-ai-risk-desk__risk_get_daily_macro_brief" not in t
+        assert "mcp__solo-ai-risk-desk__risk_get_nq_gamma_brief" not in t
+
+
+
 
 
 
