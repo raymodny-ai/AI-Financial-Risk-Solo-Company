@@ -43,8 +43,19 @@ logger = logging.getLogger(__name__)
 TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     {
         "name": "risk_get_briefing",
-        "description": "获取公司全局晨报简报：待审体检卡、等待编组审批任务、红黄灯预警标的与近期历史教训。",
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "description": "获取首席执行秘书分时段简报：支持 edition='pre_market'（08:45 ET 开盘前：隔夜5源新闻/热搜/SOFR与宏观日历/亚盘SGE溢价/待批门禁）、edition='post_close'（18:15 ET 收盘后：雷达红黄灯/CBOE Gamma/NQ 0DTE/贵金属全栈底数与新视角/待审卡）或 edition='all'（全量总览+完整投送时刻表）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "edition": {
+                    "type": "string",
+                    "enum": ["all", "pre_market", "post_close"],
+                    "default": "all",
+                    "description": "简报版本：pre_market（开盘前晨报）/ post_close（收盘后复盘简报）/ all（全量总览）",
+                }
+            },
+            "additionalProperties": False,
+        },
     },
     {
         "name": "risk_manage_watchlist",
@@ -447,7 +458,8 @@ def _parse_claims(raw_claims: Any) -> List[ClaimRef]:
 
 
 def _tool_get_briefing(args: Dict[str, Any], db: Session, runner: Any) -> Dict[str, Any]:
-    return build_executive_briefing(db)
+    edition = str(args.get("edition") or "all").strip().lower()
+    return build_executive_briefing(db, edition=edition, feeds_dir=_get_feeds_dir(runner))
 
 
 def _tool_manage_watchlist(args: Dict[str, Any], db: Session, runner: Any) -> Dict[str, Any]:

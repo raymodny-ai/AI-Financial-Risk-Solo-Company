@@ -1007,6 +1007,22 @@ def test_nq_gamma_brief_adapter_invariants_redlines_mcp_and_secretary(tmp_path, 
             assert brief["nq_gamma_snapshot"]["session"] == "NQ-2026-12-21-RTH"
             assert brief["nq_gamma_snapshot"]["flips"] == 1
             assert "NQ 0DTE" in brief["summary_markdown"]
+
+            # Verify Pre-Market vs Post-Close split & scheduled delivery archive
+            from app.risk_company.agents.secretary import deliver_scheduled_briefing
+
+            pre = build_executive_briefing(db, edition="pre_market", feeds_dir=feeds)
+            post = build_executive_briefing(db, edition="post_close", feeds_dir=feeds)
+            assert pre["edition"] == "pre_market" and "美股开盘前晨报" in pre["summary_markdown"]
+            assert "NQ 0DTE" not in pre["summary_markdown"]
+            assert post["edition"] == "post_close" and "美股收盘后全量复盘简报" in post["summary_markdown"]
+            assert "NQ 0DTE" in post["summary_markdown"]
+            assert len(pre["delivery_schedule"]) >= 8
+
+            deliv = deliver_scheduled_briefing(db, edition="post_close", feeds_dir=feeds)
+            assert deliv["ok"] is True
+            assert Path(deliv["archive_path"]).exists()
+            assert Path(deliv["latest_path"]).exists()
     finally:
         fastapi_app.dependency_overrides.clear()
 

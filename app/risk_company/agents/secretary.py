@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 import json
 import logging
+import os
 from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 from pydantic import BaseModel, Field
@@ -352,8 +355,92 @@ def _build_nq_gamma_snapshot(feeds_dir: Optional[str | Path] = None) -> Dict[str
     }
 
 
-def build_executive_briefing(db: Session) -> Dict[str, Any]:
-    """Assemble zero-token structured executive briefing for Web Secretary Office and IM push."""
+DELIVERY_SCHEDULE: List[Dict[str, str]] = [
+    {
+        "phase": "亚盘早间预热",
+        "time_et": "前一日 19:00 ET (冬) / 20:00 ET (夏)",
+        "time_bj": "每日 08:00 北京时间",
+        "job_id": "daily_asia_morning_sync",
+        "data_scope": "Google Trends 全球财经热搜 + 5 源资本市场新闻(含亚洲时段) + 上金所 Au99.99 / 亚盘贵金属底数",
+        "delivery": "静默刷新缓存，供亚洲时段查阅",
+    },
+    {
+        "phase": "美股开盘前 · 数据准备",
+        "time_et": "周一至周五 08:15 ET",
+        "time_bj": "21:15 (冬) / 20:15 (夏)",
+        "job_id": "premarket_data_sync",
+        "data_scope": "5 源 24h 资本新闻 + 动态 A4 PDF + Google Trends + 亚欧盘贵金属/SGE + 08:00 ET 最新 SOFR/EFFR",
+        "delivery": "确定性入库，零 LLM",
+    },
+    {
+        "phase": "美股开盘前 · 秘书投送《盘前简报》",
+        "time_et": "周一至周五 08:45 ET (开盘前 45m)",
+        "time_bj": "21:45 (冬) / 20:45 (夏)",
+        "job_id": "secretary_premarket_delivery",
+        "data_scope": "补刷 08:30 ET 当日美国宏观发布(CPI/PCE/非农/初请) + 今日国债拍卖/缴款窗口 + 隔夜 5 源新闻 + 热搜 + 亚盘 SGE 溢价 + 待审批门禁",
+        "delivery": "自动归档 pre_market_YYYY-MM-DD.md + 写入秘书台记录 + 若配 IM 通道则自动推送",
+    },
+    {
+        "phase": "美股收盘后 · NQ 0DTE 盘中结构",
+        "time_et": "周一至周五 17:00 ET (收盘后 1h)",
+        "time_bj": "次日 06:00 (冬) / 05:00 (夏)",
+        "job_id": "daily_nq_gamma_brief_sync",
+        "data_scope": "niubitrader NQ 0DTE 全节 780 帧净 Gamma / Vanna / Charm / 可靠 ZGL(≤300点) 与不变式自检",
+        "delivery": "确定性落盘 nq-gamma-YYYY-MM-DD.md/.json",
+    },
+    {
+        "phase": "美股收盘后 · CBOE Gamma + 跨资产 + 贵金属全栈",
+        "time_et": "周一至周五 17:15 ET (收盘后 1h15m)",
+        "time_bj": "次日 06:15 (冬) / 05:15 (夏)",
+        "job_id": "postclose_market_and_pm_sync",
+        "data_scope": "CBOE 3 链(_NDX/QQQ/GLD) 盘后定版 Gamma + 17 Yahoo 收盘 + 39 FRED(含周四 16:30 ET 美联储 H.4.1) + 27 项贵金属跨资产/真金银比(含周五 15:30 ET CFTC COT)",
+        "delivery": "确定性入库并镜像刷新 14 条 FRED 基准",
+    },
+    {
+        "phase": "美股收盘后 · MiroFish 舆情沙盘推演",
+        "time_et": "周一至周五 17:30 ET",
+        "time_bj": "次日 06:30 (冬) / 05:30 (夏)",
+        "job_id": "nas_qoder:mirofish-us-metals-sim",
+        "data_scope": "NAS Qoder 独立定时任务：基于盘后实情跑美股与贵金属多智能体舆情推演",
+        "delivery": "归档至 NAS Qoder workspace",
+    },
+    {
+        "phase": "美股收盘后 · 全观察池轻量雷达",
+        "time_et": "周一至周五 18:00 ET (收盘后 2h)",
+        "time_bj": "次日 07:00 (冬) / 06:00 (夏)",
+        "job_id": "daily_radar",
+        "data_scope": "在全部收盘日线与 FRED/PM 底数齐备后，执行第 1 部门全池红黄灯规则扫描",
+        "delivery": "刷新观察池状态并触发红黄灯预警",
+    },
+    {
+        "phase": "美股收盘后 · 秘书投送《盘后全量复盘简报》",
+        "time_et": "周一至周五 18:15 ET (收盘后 2h15m)",
+        "time_bj": "次日 07:15 (冬) / 06:15 (夏)",
+        "job_id": "secretary_postclose_delivery",
+        "data_scope": "当日收盘雷达红黄灯 + CBOE NDX/QQQ/GLD Gamma + NQ 0DTE 独立复盘 + 贵金属全栈底数与新视角 + 待终审体检卡与历史教训",
+        "delivery": "自动归档 post_close_YYYY-MM-DD.md + 写入秘书台记录 + 若配 IM 通道则自动推送",
+    },
+    {
+        "phase": "周度体检与校准闭环",
+        "time_et": "周六 09:00 ET & 周日 18:00 ET",
+        "time_bj": "周六 22:00 & 周一 07:00",
+        "job_id": "weekly_deep_dive / weekly_backtest",
+        "data_scope": "周六全池深度体检；周日历史体检卡回测校准与 Post-Mortem 教训入库（周一盘前由秘书呈报）",
+        "delivery": "归档至待审体检卡与经验记忆库",
+    },
+]
+
+
+def build_executive_briefing(
+    db: Session,
+    edition: str = "all",
+    feeds_dir: Optional[str | Path] = None,
+) -> Dict[str, Any]:
+    """Assemble zero-token structured executive briefing (`pre_market` | `post_close` | `all`)."""
+    clean_edition = str(edition or "all").strip().lower()
+    if clean_edition not in ("all", "pre_market", "post_close"):
+        clean_edition = "all"
+
     pending_cards = (
         db.query(RiskCard)
         .filter_by(status="PENDING_REVIEW")
@@ -418,7 +505,13 @@ def build_executive_briefing(db: Session) -> Dict[str, Any]:
         for i in (red_items + yellow_items)[:10]
     ]
 
+    edition_titles = {
+        "pre_market": "🌅 **首席执行秘书 · 美股开盘前晨报（Pre-Market）**",
+        "post_close": "🌆 **首席执行秘书 · 美股收盘后全量复盘简报（Post-Close）**",
+        "all": "💼 **首席执行秘书 · 全局综合态势简报**",
+    }
     lines = [
+        edition_titles[clean_edition],
         f"- **待确认编组门禁**：{len(awaiting_list)} 项 | **待创始人终审体检卡**：{len(pending_list)} 份",
         f"- **深检队列**：执行中 {running_cnt} · 排队中 {queued_cnt} | **观察池**：{len(watchlist_items)} 只（🔴红灯 {len(red_items)} · 🟡黄灯 {len(yellow_items)}）",
     ]
@@ -435,84 +528,108 @@ def build_executive_briefing(db: Session) -> Dict[str, Any]:
         for c in pending_list[:5]:
             icon = "🔴" if c["ai_rating"] == "HIGH_RED" else ("🟡" if c["ai_rating"] == "MEDIUM_YELLOW" else "🟢")
             lines.append(f"- {icon} `{c['symbol']}` ({c['card_id']})：{c['executive_summary'][:90]}")
-    if radar_alerts:
-        lines.append("\n**📡 观察池最新异动提醒：**")
-        for ra in radar_alerts[:5]:
-            icon = "🔴" if ra["status"] == "HIGH_RED" else "🟡"
-            hold = " [已持仓]" if ra["is_holding"] else ""
-            lines.append(f"- {icon} `{ra['symbol']}`{hold} ({ra['last_data_date'] or '无日期'})")
 
-    pm_intel = _build_pm_intel_snapshot()
-    if pm_intel:
-        bits = []
-        if pm_intel.get("true_gsr") is not None:
-            p_str = f" (250日分位 {pm_intel['true_gsr_pctile_250d']}%)" if pm_intel.get("true_gsr_pctile_250d") is not None else ""
-            bits.append(f"真金银比 `{pm_intel['true_gsr']}`{p_str}")
-        if pm_intel.get("cftc_gold_pctile_3y") is not None:
-            bits.append(f"CFTC黄金COT `{pm_intel['cftc_gold_pctile_3y']}%`")
-        if pm_intel.get("cftc_silver_pctile_3y") is not None:
-            bits.append(f"白银COT `{pm_intel['cftc_silver_pctile_3y']}%`")
-        if pm_intel.get("sge_prem_pct") is not None:
-            bits.append(f"上金所溢价 `{pm_intel['sge_prem_pct']:+.2f}%`")
-        if pm_intel.get("aisc_margin_pct") is not None:
-            bits.append(f"金矿AISC安全垫 `{pm_intel['aisc_margin_pct']}%`")
-        if bits:
-            lines.append("\n**🪙 贵金属全栈底数速览：**\n- " + " · ".join(bits))
-        for ang in (pm_intel.get("new_angles") or [])[:3]:
-            lines.append(f"- 💡 {ang}")
+    pm_intel = _build_pm_intel_snapshot(feeds_dir)
+    gt_snap = _build_google_trends_snapshot(feeds_dir)
+    macro_brief = _build_daily_macro_brief_snapshot(feeds_dir)
+    cap_news = _build_capital_news_snapshot(feeds_dir)
+    nq_gamma = _build_nq_gamma_snapshot(feeds_dir)
 
-    gt_snap = _build_google_trends_snapshot()
-    if gt_snap and gt_snap.get("top_items"):
-        lines.append(
-            f"\n**🔥 全球 Google Trends 财经热搜（{gt_snap.get('day')} · 命中 {gt_snap.get('finance_count', 0)} 条，观察池命中 {gt_snap.get('watchlist_hit_count', 0)} 条）：**"
-        )
-        for it in gt_snap["top_items"][:5]:
-            wl = f" 🎯[{','.join(it['watchlist_hits'])}]" if it.get("watchlist_hits") else ""
-            hl = f" — {it['top_headline'][:70]}" if it.get("top_headline") else ""
-            lines.append(f"- `{it['keyword']}` ({it['geo']} · {it['traffic_raw']}){wl}{hl}")
-
-    macro_brief = _build_daily_macro_brief_snapshot()
-    if macro_brief:
-        mbits = []
-        if macro_brief.get("sofr_iorb_spread_bp") is not None:
-            mbits.append(f"SOFR-IORB `{int(macro_brief['sofr_iorb_spread_bp']):+d}bp` (连{macro_brief.get('sofr_iorb_run_days', 0)}日)")
-        if macro_brief.get("wresbal_T") is not None:
-            mbits.append(f"准备金 `{macro_brief['wresbal_T']:.2f}T`")
-        if macro_brief.get("hy_oas") is not None:
-            mbits.append(f"HY OAS `{macro_brief['hy_oas']:.2f}%` (52w `{macro_brief.get('hy_pct_rank_52w', '--')}%`)")
-        if macro_brief.get("gld_net_gamma_B") is not None:
-            mbits.append(f"GLD Gamma `{macro_brief['gld_net_gamma_B']:+.2f}B`")
-        if macro_brief.get("ndx_qqq_combined_gamma_B") is not None:
-            mbits.append(f"NDX+QQQ Gamma `{macro_brief['ndx_qqq_combined_gamma_B']:+.2f}B`")
-        if mbits:
+    # Pre-Market Focus: Overnight 5-source News + Google Trends + 08:00/08:30 ET Liquidity & Calendar + Asia SGE Premium
+    if clean_edition in ("all", "pre_market"):
+        if cap_news and cap_news.get("top_items"):
+            pdf_tag = " · PDF已归档" if cap_news.get("pdf_path") else ""
             lines.append(
-                f"\n**🏦 美股盘后美元流动性与 CBOE 期权 Gamma（as-of {macro_brief.get('as_of_session')}）：**\n- " + " · ".join(mbits)
+                f"\n**🗞️ 隔夜 24h 资本市场 5 源新闻简报（{cap_news.get('date')} · 共 {cap_news.get('item_count', 0)} 条：英文 {cap_news.get('en_count', 0)} / 中文 {cap_news.get('cn_count', 0)}{pdf_tag}）：**"
             )
-        for sig in (macro_brief.get("risk_signals") or [])[:3]:
-            lines.append(f"- 🧭 {sig}")
+            for it in cap_news["top_items"][:5]:
+                assets_s = ",".join((it.get("affected_assets") or ["MACRO"])[:3])
+                lines.append(f"- `{it.get('source')}` [{assets_s}] {str(it.get('headline') or '')[:95]}")
 
-    cap_news = _build_capital_news_snapshot()
-    if cap_news and cap_news.get("top_items"):
-        pdf_tag = f" · PDF已归档" if cap_news.get("pdf_path") else ""
-        lines.append(
-            f"\n**🗞️ 过去 24h 资本市场 5 源新闻简报（{cap_news.get('date')} · 共 {cap_news.get('item_count', 0)} 条：英文 {cap_news.get('en_count', 0)} / 中文 {cap_news.get('cn_count', 0)}{pdf_tag}）：**"
-        )
-        for it in cap_news["top_items"][:5]:
-            assets_s = ",".join((it.get("affected_assets") or ["MACRO"])[:3])
-            lines.append(f"- `{it.get('source')}` [{assets_s}] {str(it.get('headline') or '')[:95]}")
+        if gt_snap and gt_snap.get("top_items"):
+            lines.append(
+                f"\n**🔥 全球 Google Trends 财经热搜（{gt_snap.get('day')} · 命中 {gt_snap.get('finance_count', 0)} 条，观察池命中 {gt_snap.get('watchlist_hit_count', 0)} 条）：**"
+            )
+            for it in gt_snap["top_items"][:5]:
+                wl = f" 🎯[{','.join(it['watchlist_hits'])}]" if it.get("watchlist_hits") else ""
+                hl = f" — {it['top_headline'][:70]}" if it.get("top_headline") else ""
+                lines.append(f"- `{it['keyword']}` ({it['geo']} · {it['traffic_raw']}){wl}{hl}")
 
-    nq_gamma = _build_nq_gamma_snapshot()
-    if nq_gamma:
-        zgl = nq_gamma.get("last_reliable_zgl") or {}
-        zgl_s = f"末可靠ZGL `{zgl.get('level')}`" if zgl.get("level") is not None else "ZGL全节不可靠"
-        pos_pct = round(float(nq_gamma["gamma_share_pos"]) * 100) if nq_gamma.get("gamma_share_pos") is not None else "--"
-        iv_warn = " ⚠️临到期IV发散" if nq_gamma.get("iv_divergent") else ""
-        lines.append(
-            f"\n**⚡ NQ 0DTE 盘中净 Gamma（niubitrader 独立口径 · `{nq_gamma.get('session')}` · {nq_gamma.get('gamma_frames')} 帧 · 不变式{'通过' if nq_gamma.get('invariant_ok') else '异常'}{iv_warn}）：**\n"
-            f"- 末帧 NQ `{nq_gamma.get('last_forward')}` · 正帧占比 `{pos_pct}%` · 日内翻转 `{nq_gamma.get('flips')}` 次 · 折 `{nq_gamma.get('contracts_equivalent')}` 张 NQ 等价 · {zgl_s}"
-        )
+        if clean_edition == "pre_market":
+            # In pre-market, surface SOFR-IORB + Treasury/Macro calendar + Asia SGE premium cleanly
+            if macro_brief:
+                pbits = []
+                if macro_brief.get("sofr_iorb_spread_bp") is not None:
+                    pbits.append(f"SOFR-IORB `{int(macro_brief['sofr_iorb_spread_bp']):+d}bp` (连{macro_brief.get('sofr_iorb_run_days', 0)}日)")
+                if macro_brief.get("dfii10") is not None:
+                    pbits.append(f"10Y TIPS `{macro_brief['dfii10']:.2f}%`")
+                if macro_brief.get("hy_oas") is not None:
+                    pbits.append(f"HY OAS `{macro_brief['hy_oas']:.2f}%` (52w `{macro_brief.get('hy_pct_rank_52w', '--')}%`)")
+                if pbits:
+                    lines.append("\n**🏦 盘前美元流动性与利率锚（最新 FRED 观测）：**\n- " + " · ".join(pbits))
+            if pm_intel and pm_intel.get("sge_prem_pct") is not None:
+                lines.append(
+                    f"\n**🌏 亚盘贵金属实物信号**：上金所 Au99.99 实时境内外溢价 `{pm_intel['sge_prem_pct']:+.2f}%` · 真金银比 `{pm_intel.get('true_gsr', '--')}`"
+                )
+
+    # Post-Close Focus: Radar Alerts + CBOE Gamma & Liquidity + NQ 0DTE Intraday + Full PM Intel & Angles
+    if clean_edition in ("all", "post_close"):
+        if radar_alerts:
+            lines.append("\n**📡 收盘观察池雷达异动提醒：**")
+            for ra in radar_alerts[:5]:
+                icon = "🔴" if ra["status"] == "HIGH_RED" else "🟡"
+                hold = " [已持仓]" if ra["is_holding"] else ""
+                lines.append(f"- {icon} `{ra['symbol']}`{hold} ({ra['last_data_date'] or '无日期'})")
+
+        if macro_brief:
+            mbits = []
+            if macro_brief.get("sofr_iorb_spread_bp") is not None:
+                mbits.append(f"SOFR-IORB `{int(macro_brief['sofr_iorb_spread_bp']):+d}bp` (连{macro_brief.get('sofr_iorb_run_days', 0)}日)")
+            if macro_brief.get("wresbal_T") is not None:
+                mbits.append(f"准备金 `{macro_brief['wresbal_T']:.2f}T`")
+            if macro_brief.get("hy_oas") is not None:
+                mbits.append(f"HY OAS `{macro_brief['hy_oas']:.2f}%` (52w `{macro_brief.get('hy_pct_rank_52w', '--')}%`)")
+            if macro_brief.get("gld_net_gamma_B") is not None:
+                mbits.append(f"GLD Gamma `{macro_brief['gld_net_gamma_B']:+.2f}B`")
+            if macro_brief.get("ndx_qqq_combined_gamma_B") is not None:
+                mbits.append(f"NDX+QQQ Gamma `{macro_brief['ndx_qqq_combined_gamma_B']:+.2f}B`")
+            if mbits:
+                lines.append(
+                    f"\n**🏦 美股盘后美元流动性与 CBOE 期权 Gamma（as-of {macro_brief.get('as_of_session')}）：**\n- " + " · ".join(mbits)
+                )
+            for sig in (macro_brief.get("risk_signals") or [])[:3]:
+                lines.append(f"- 🧭 {sig}")
+
+        if nq_gamma:
+            zgl = nq_gamma.get("last_reliable_zgl") or {}
+            zgl_s = f"末可靠ZGL `{zgl.get('level')}`" if zgl.get("level") is not None else "ZGL全节不可靠"
+            pos_pct = round(float(nq_gamma["gamma_share_pos"]) * 100) if nq_gamma.get("gamma_share_pos") is not None else "--"
+            iv_warn = " ⚠️临到期IV发散" if nq_gamma.get("iv_divergent") else ""
+            lines.append(
+                f"\n**⚡ NQ 0DTE 盘中净 Gamma（niubitrader 独立口径 · `{nq_gamma.get('session')}` · {nq_gamma.get('gamma_frames')} 帧 · 不变式{'通过' if nq_gamma.get('invariant_ok') else '异常'}{iv_warn}）：**\n"
+                f"- 末帧 NQ `{nq_gamma.get('last_forward')}` · 正帧占比 `{pos_pct}%` · 日内翻转 `{nq_gamma.get('flips')}` 次 · 折 `{nq_gamma.get('contracts_equivalent')}` 张 NQ 等价 · {zgl_s}"
+            )
+
+        if pm_intel:
+            bits = []
+            if pm_intel.get("true_gsr") is not None:
+                p_str = f" (250日分位 {pm_intel['true_gsr_pctile_250d']}%)" if pm_intel.get("true_gsr_pctile_250d") is not None else ""
+                bits.append(f"真金银比 `{pm_intel['true_gsr']}`{p_str}")
+            if pm_intel.get("cftc_gold_pctile_3y") is not None:
+                bits.append(f"CFTC黄金COT `{pm_intel['cftc_gold_pctile_3y']}%`")
+            if pm_intel.get("cftc_silver_pctile_3y") is not None:
+                bits.append(f"白银COT `{pm_intel['cftc_silver_pctile_3y']}%`")
+            if pm_intel.get("sge_prem_pct") is not None:
+                bits.append(f"上金所溢价 `{pm_intel['sge_prem_pct']:+.2f}%`")
+            if pm_intel.get("aisc_margin_pct") is not None:
+                bits.append(f"金矿AISC安全垫 `{pm_intel['aisc_margin_pct']}%`")
+            if bits:
+                lines.append("\n**🪙 贵金属全栈底数速览：**\n- " + " · ".join(bits))
+            for ang in (pm_intel.get("new_angles") or [])[:3]:
+                lines.append(f"- 💡 {ang}")
 
     return {
+        "edition": clean_edition,
         "counts": {
             "awaiting_dispatch": len(awaiting_list),
             "pending_cards": len(pending_list),
@@ -534,7 +651,63 @@ def build_executive_briefing(db: Session) -> Dict[str, Any]:
             {"symbol": ls.symbol, "lesson_type": ls.lesson_type, "lesson_text": ls.lesson_text}
             for ls in recent_lessons
         ],
+        "delivery_schedule": DELIVERY_SCHEDULE,
         "summary_markdown": "\n".join(lines),
+    }
+
+
+def deliver_scheduled_briefing(
+    db: Session,
+    edition: str,
+    feeds_dir: Optional[str | Path] = None,
+) -> Dict[str, Any]:
+    """Archive a scheduled Pre-Market or Post-Close briefing to disk, log to SecretaryMessage, and push IM if enabled."""
+    clean_edition = "pre_market" if str(edition).lower() == "pre_market" else "post_close"
+    briefing = build_executive_briefing(db, edition=clean_edition, feeds_dir=feeds_dir)
+    md = briefing["summary_markdown"]
+
+    now_et = datetime.now(ZoneInfo("America/New_York"))
+    day_et = now_et.strftime("%Y-%m-%d")
+    base_feeds = Path(feeds_dir) if feeds_dir is not None else Path(settings.user_feeds_dir)
+    out_dir = base_feeds / "reports" / "secretary_briefings"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    dated_path = out_dir / f"{clean_edition}_{day_et}.md"
+    latest_path = out_dir / f"latest_{clean_edition}.md"
+    header = f"<!-- delivered_at_et: {now_et.isoformat()} | edition: {clean_edition} -->\n\n"
+    for target in (dated_path, latest_path):
+        tmp = target.with_suffix(".md.tmp")
+        tmp.write_text(header + md + "\n", encoding="utf-8")
+        os.replace(tmp, target)
+
+    title = (
+        f"🌅 Solo AI Risk Desk · 美股开盘前晨报 ({day_et})"
+        if clean_edition == "pre_market"
+        else f"🌆 Solo AI Risk Desk · 美股收盘后复盘简报 ({day_et})"
+    )
+    push_res = dispatch_event_notification(db, "scheduled_briefing", title, md)
+    db.add(
+        SecretaryMessage(
+            role="assistant",
+            content=md,
+            actions_taken=[
+                {
+                    "tool": "scheduled_briefing_delivery",
+                    "status": "ok",
+                    "detail": f"edition={clean_edition}, file={dated_path.name}, im_pushed={bool(push_res)}",
+                }
+            ],
+            guardrail_triggered=False,
+        )
+    )
+    db.commit()
+    return {
+        "ok": True,
+        "edition": clean_edition,
+        "day_et": day_et,
+        "archive_path": str(dated_path),
+        "latest_path": str(latest_path),
+        "im_dispatched": bool(push_res),
     }
 
 
@@ -857,6 +1030,22 @@ async def handle_secretary_chat(
             reply_parts.append("📨 已将最新公司态势简报推送至已配置的 IM 通道。")
         else:
             reply_parts.append("ℹ️ 尚未配置企业微信或钉钉 Webhook，请前往「⚙️ 红线与系统配置」填写后即可一键推送。")
+
+    # 2e-sched. Pre-market / Post-close edition briefing & delivery schedule
+    if any(k in clean_msg for k in ("开盘前简报", "盘前晨报", "盘前简报")):
+        briefing = build_executive_briefing(db, edition="pre_market", feeds_dir=getattr(runner, "feeds_dir", None))
+        actions.append({"tool": "get_briefing", "status": "ok", "detail": "edition=pre_market"})
+        reply_parts.append(briefing["summary_markdown"])
+    elif any(k in clean_msg for k in ("收盘简报", "盘后简报", "盘后复盘", "晚报")):
+        briefing = build_executive_briefing(db, edition="post_close", feeds_dir=getattr(runner, "feeds_dir", None))
+        actions.append({"tool": "get_briefing", "status": "ok", "detail": "edition=post_close"})
+        reply_parts.append(briefing["summary_markdown"])
+    elif any(k in clean_msg for k in ("投送时刻表", "数据时间表", "推送计划", "简报时间")):
+        sched_lines = ["🗓️ **Solo AI Risk Desk · 首席执行秘书分时段数据与投送时刻表**"]
+        for row in DELIVERY_SCHEDULE:
+            sched_lines.append(f"- **{row['phase']}**（{row['time_et']} / {row['time_bj']}）：{row['data_scope']} → *{row['delivery']}*")
+        actions.append({"tool": "get_delivery_schedule", "status": "ok", "detail": f"{len(DELIVERY_SCHEDULE)} slots"})
+        reply_parts.append("\n".join(sched_lines))
 
     # 2f. Query specific card / symbol details or executive briefing
     if not reply_parts:

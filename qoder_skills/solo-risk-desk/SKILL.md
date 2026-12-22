@@ -49,8 +49,10 @@ description: Solo AI Risk Desk v7.0（1人AI财经风险分析公司）总控技
 
 ## 三、标准全流程 SOP（四道验收门禁）
 
-### 场景 A：日常早盘晨报 / 轻雷达 / 观察池维护
-- 晨报：调 `risk_get_briefing`（内含最新 `pm_intel_snapshot` 贵金属底数/新视角 + `google_trends_snapshot` 全球热搜 + `daily_macro_brief_snapshot` 美股盘后流动性与 CBOE Gamma + `nq_gamma_snapshot` NQ 0DTE 盘中净暴露 + `capital_news_snapshot` 5 源 24h 新闻与 A4 PDF），向创始人汇报全局态势。
+### 场景 A：分时段秘书简报（开盘前 vs 收盘后）/ 轻雷达 / 观察池维护
+- **美股开盘前晨报（`08:45 ET` 自动归档投送）**：调 `risk_get_briefing(edition="pre_market")` → 聚焦隔夜 24h 5 源资本市场新闻（+当日 A4 PDF 路径）、全球 Google Trends 财经热搜、`08:00/08:30 ET` 最新 SOFR-IORB 与当日美国宏观发布/财政部缴款窗口、亚盘上金所 `Au99.99` 实时溢价、以及待审批门禁。
+- **美股收盘后复盘简报（`18:15 ET` 自动归档投送）**：调 `risk_get_briefing(edition="post_close")` → 聚焦 `18:00 ET` 当日收盘观察池红黄灯、CBOE `_NDX`/`QQQ`/`GLD` 盘后做市商 Gamma、NQ 0DTE 盘中 780 帧净暴露与 ZGL 独立复盘、贵金属全栈底数与新视角（含周四 H.4.1 与周五 CFTC COT），以及待终审体检卡与历史教训。
+- **全量总览与时刻表**：调 `risk_get_briefing(edition="all")`（返回全部快照 + `delivery_schedule` 完整投送时间表）。
 - NQ 0DTE 盘中 Gamma 简报：调 `risk_get_nq_gamma_brief(refresh=False, include_markdown=False)`（传 `refresh=True` 即时拉取 `api.niubitrader.com` 780 帧数据；**严禁与 CBOE 口径混用**，且须遵循 5 条红线：检查 `invariant_ok`、仅引用离价 ≤300 点的可靠 ZGL、标明临到期 IV>50% 发散、不得把未声明归属的『净』臆断为做市商方向预测）。
 - 24 小时资本市场新闻简报：调 `risk_get_capital_market_news(asset="", refresh=False)`（传 `refresh=True` 立即联网抓取 Kitco / InvestingLive / FXStreet / TradingEconomics / fx678 / 新浪 7×24 并生成当日动态日期 JSON + Markdown + A4 PDF，严守零方向判断纯事实汇总）。
 - 美股流动性与 CBOE Gamma 日报：调 `risk_get_daily_macro_brief(scope="all", refresh=False)`（传 `refresh=True` 可立即联网重跑 39 条 FRED + 3 条 CBOE 期权链 + 财政部拍卖日历并镜像刷新 FRED 基准）。

@@ -12,6 +12,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app.core.config import settings
 from app.models.database import SessionLocal
+from app.risk_company.agents.secretary import deliver_scheduled_briefing
 from app.risk_company.data_providers.adapters.capital_market_news import CapitalMarketNewsAdapter
 from app.risk_company.data_providers.adapters.daily_macro_brief import DailyMacroBriefAdapter
 from app.risk_company.data_providers.adapters.google_trends import GoogleTrendsFinanceAdapter
@@ -113,86 +114,99 @@ class RiskScheduler:
             dest = backup_sqlite_db(db_file, settings.backups_dir, keep=14)
             logger.info("Scheduled SQLite backup created: %s", dest)
 
-    def _job_daily_morning_intel_sync(self) -> None:
-        """Zero-LLM 08:00 Asia/Shanghai deterministic refresh: Google Trends finance + PM full-stack intel."""
-        logger.info("Scheduled job: running 08:00 Beijing Google Trends + PM intel deterministic sync...")
-        try:
-            with self.session_factory() as db:
-                wl_rows = db.query(WatchlistItem).filter_by(enabled=True).all()
-                wl_terms = {w.symbol: (w.display_name or w.symbol) for w in wl_rows}
-            gt_res = GoogleTrendsFinanceAdapter(feeds_dir=self.runner.feeds_dir).sync_now(watchlist_terms=wl_terms)
-            logger.info(
-                "Daily Google Trends sync finished: ok=%s finance=%s watchlist_hits=%s",
-                gt_res.get("ok"),
-                gt_res.get("finance_count"),
-                gt_res.get("watchlist_hit_count"),
-            )
-        except Exception as exc:
-            logger.warning("Daily Google Trends sync failed: %s", exc)
-        try:
-            pm_res = PmIntelFeedsAdapter(feeds_dir=self.runner.feeds_dir).sync_now()
-            logger.info("Daily PM intel sync finished: ok=%s", pm_res.get("ok"))
-        except Exception as exc:
-            logger.warning("Daily PM intel sync failed: %s", exc)
-        try:
-            with self.session_factory() as db:
-                wl_rows = db.query(WatchlistItem).filter_by(enabled=True).all()
-                wl_terms = {w.symbol: (w.display_name or w.symbol) for w in wl_rows}
-            cn_res = CapitalMarketNewsAdapter(feeds_dir=self.runner.feeds_dir).sync_now(watchlist_terms=wl_terms)
-            logger.info(
-                "Daily Beijing 5-source capital news sync finished: ok=%s items=%s pdf=%s",
-                cn_res.get("ok"),
-                cn_res.get("item_count"),
-                bool(cn_res.get("pdf_path")),
-            )
-        except Exception as exc:
-            logger.warning("Daily Beijing capital news sync failed: %s", exc)
+    def _load_watchlist_terms(self) -> dict[str, str]:
+        with self.session_factory() as db:
+            wl_rows = db.query(WatchlistItem).filter_by(enabled=True).all()
+            return {w.symbol: (w.display_name or w.symbol) for w in wl_rows}
 
-    def _job_daily_us_premarket_news_sync(self) -> None:
-        """Zero-LLM 08:00 America/New_York deterministic 5-source capital news + dynamic A4 PDF (replaces legacy FinPanel cron)."""
-        logger.info("Scheduled job: running 08:00 ET 5-source capital market news + PDF sync...")
+    def _job_daily_asia_morning_sync(self) -> None:
+        """Zero-LLM 08:00 Asia/Shanghai refresh: Google Trends + 5-source Capital News + Asia SGE/PM feeds."""
+        logger.info("Scheduled job [Asia Morning 08:00 CST]: syncing Trends + Capital News + PM/SGE...")
+        wl_terms = self._load_watchlist_terms()
+        for label, fn in (
+            ("GoogleTrends", lambda: GoogleTrendsFinanceAdapter(feeds_dir=self.runner.feeds_dir).sync_now(watchlist_terms=wl_terms)),
+            ("CapitalNews", lambda: CapitalMarketNewsAdapter(feeds_dir=self.runner.feeds_dir).sync_now(watchlist_terms=wl_terms)),
+            ("PmIntel", lambda: PmIntelFeedsAdapter(feeds_dir=self.runner.feeds_dir).sync_now()),
+        ):
+            try:
+                res = fn()
+                logger.info("[Asia Morning] %s sync ok=%s", label, res.get("ok"))
+            except Exception as exc:
+                logger.warning("[Asia Morning] %s sync failed: %s", label, exc)
+
+    def _job_premarket_data_sync(self) -> None:
+        """Zero-LLM Mon-Fri 08:15 America/New_York pre-market refresh: 5-source News + PDF + Trends + PM/SGE + 08:00 ET SOFR."""
+        logger.info("Scheduled job [Pre-Market 08:15 ET]: refreshing overnight news, PDF, trends, SGE & SOFR...")
+        wl_terms = self._load_watchlist_terms()
+        for label, fn in (
+            ("CapitalNews+PDF", lambda: CapitalMarketNewsAdapter(feeds_dir=self.runner.feeds_dir).sync_now(watchlist_terms=wl_terms)),
+            ("GoogleTrends", lambda: GoogleTrendsFinanceAdapter(feeds_dir=self.runner.feeds_dir).sync_now(watchlist_terms=wl_terms)),
+            ("PmIntel(Asia/EU)", lambda: PmIntelFeedsAdapter(feeds_dir=self.runner.feeds_dir).sync_now(include_cftc=False)),
+            ("DailyMacro(SOFR/Cal)", lambda: DailyMacroBriefAdapter(feeds_dir=self.runner.feeds_dir).sync_now()),
+        ):
+            try:
+                res = fn()
+                logger.info("[Pre-Market 08:15 ET] %s ok=%s", label, res.get("ok"))
+            except Exception as exc:
+                logger.warning("[Pre-Market 08:15 ET] %s failed: %s", label, exc)
+
+    def _job_secretary_premarket_delivery(self) -> None:
+        """Mon-Fri 08:45 America/New_York (45m before open): refresh 08:30 ET FRED releases & deliver Pre-Market Briefing."""
+        logger.info("Scheduled job [Pre-Market Delivery 08:45 ET]: capturing 08:30 ET macro releases & delivering Secretary Pre-Market Briefing...")
+        try:
+            DailyMacroBriefAdapter(feeds_dir=self.runner.feeds_dir).sync_now()
+        except Exception as exc:
+            logger.warning("[Pre-Market 08:45 ET] 08:30 macro refresh failed: %s", exc)
         try:
             with self.session_factory() as db:
-                wl_rows = db.query(WatchlistItem).filter_by(enabled=True).all()
-                wl_terms = {w.symbol: (w.display_name or w.symbol) for w in wl_rows}
-            res = CapitalMarketNewsAdapter(feeds_dir=self.runner.feeds_dir).sync_now(watchlist_terms=wl_terms)
-            logger.info(
-                "Daily 08:00 ET capital news sync finished: ok=%s items=%s pdf=%s",
-                res.get("ok"),
-                res.get("item_count"),
-                res.get("pdf_path"),
-            )
+                out = deliver_scheduled_briefing(db, edition="pre_market", feeds_dir=self.runner.feeds_dir)
+            logger.info("[Pre-Market 08:45 ET] Secretary delivered: %s", out)
         except Exception as exc:
-            logger.warning("Daily 08:00 ET capital news sync failed: %s", exc)
+            logger.warning("[Pre-Market 08:45 ET] Secretary delivery failed: %s", exc)
 
     def _job_daily_nq_gamma_brief_sync(self) -> None:
-        """Zero-LLM Mon-Fri 17:00 America/New_York deterministic NQ 0DTE gamma/vanna/charm/ZGL sync (replaces legacy nq-gamma-brief cron)."""
-        logger.info("Scheduled job: running Mon-Fri 17:00 ET NQ 0DTE gamma brief deterministic sync...")
+        """Zero-LLM Mon-Fri 17:00 America/New_York (1h post-close): NQ 0DTE 780-frame gamma/vanna/charm/ZGL sync."""
+        logger.info("Scheduled job [Post-Close 17:00 ET]: running NQ 0DTE gamma brief deterministic sync...")
         try:
             res = NqGammaBriefAdapter(feeds_dir=self.runner.feeds_dir).sync_now()
             logger.info(
-                "Daily NQ Gamma sync finished: ok=%s session=%s gamma_frames=%s invariant_ok=%s",
+                "[Post-Close 17:00 ET] NQ Gamma ok=%s session=%s gamma_frames=%s invariant_ok=%s",
                 res.get("ok"),
                 res.get("session"),
                 res.get("gamma_frames"),
                 res.get("invariant_ok"),
             )
         except Exception as exc:
-            logger.warning("Daily NQ Gamma sync failed: %s", exc)
+            logger.warning("[Post-Close 17:00 ET] NQ Gamma sync failed: %s", exc)
 
-    def _job_daily_us_macro_brief_sync(self) -> None:
-        """Zero-LLM Mon-Fri 10:00 America/New_York deterministic refresh: CBOE 3-chain gamma + 39 FRED + TreasuryDirect + Calendar."""
-        logger.info("Scheduled job: running Mon-Fri 10:00 ET US Daily Macro Brief deterministic sync...")
+    def _job_postclose_market_and_pm_sync(self) -> None:
+        """Zero-LLM Mon-Fri 17:15 America/New_York (1h15m post-close): CBOE 3-chain final Gamma + 39 FRED (Thu H.4.1) + PM 27-series & Fri CFTC COT."""
+        logger.info("Scheduled job [Post-Close 17:15 ET]: syncing CBOE 3-chain Gamma + 39 FRED + PM full-stack (with CFTC COT)...")
         try:
-            res = DailyMacroBriefAdapter(feeds_dir=self.runner.feeds_dir).sync_now()
+            mb_res = DailyMacroBriefAdapter(feeds_dir=self.runner.feeds_dir).sync_now()
             logger.info(
-                "Daily US Macro Brief sync finished: ok=%s as_of=%s fred_mirrored=%s",
-                res.get("ok"),
-                res.get("as_of_session"),
-                res.get("fred_mirrored_count"),
+                "[Post-Close 17:15 ET] DailyMacroBrief ok=%s as_of=%s fred_mirrored=%s",
+                mb_res.get("ok"),
+                mb_res.get("as_of_session"),
+                mb_res.get("fred_mirrored_count"),
             )
         except Exception as exc:
-            logger.warning("Daily US Macro Brief sync failed: %s", exc)
+            logger.warning("[Post-Close 17:15 ET] DailyMacroBrief sync failed: %s", exc)
+        try:
+            pm_res = PmIntelFeedsAdapter(feeds_dir=self.runner.feeds_dir).sync_now()
+            logger.info("[Post-Close 17:15 ET] PmIntel ok=%s", pm_res.get("ok"))
+        except Exception as exc:
+            logger.warning("[Post-Close 17:15 ET] PmIntel sync failed: %s", exc)
+
+    def _job_secretary_postclose_delivery(self) -> None:
+        """Mon-Fri 18:15 America/New_York (after 18:00 daily_radar): deliver Secretary Post-Close Full Review Briefing."""
+        logger.info("Scheduled job [Post-Close Delivery 18:15 ET]: delivering Secretary Post-Close Briefing...")
+        try:
+            with self.session_factory() as db:
+                out = deliver_scheduled_briefing(db, edition="post_close", feeds_dir=self.runner.feeds_dir)
+            logger.info("[Post-Close 18:15 ET] Secretary delivered: %s", out)
+        except Exception as exc:
+            logger.warning("[Post-Close 18:15 ET] Secretary delivery failed: %s", exc)
 
     def reschedule_radar(self, hour: int, minute: int) -> None:
         self.radar_hour = hour
@@ -230,28 +244,42 @@ class RiskScheduler:
             id="daily_backup",
             replace_existing=True,
         )
+        # === Pre-Market Chain (Asia 08:00 CST -> US 08:15 ET -> Secretary Pre-Market Delivery 08:45 ET) ===
         self.scheduler.add_job(
-            self._job_daily_morning_intel_sync,
+            self._job_daily_asia_morning_sync,
             CronTrigger(hour=8, minute=0, timezone=ZoneInfo("Asia/Shanghai")),
-            id="daily_morning_intel_sync",
+            id="daily_asia_morning_sync",
             replace_existing=True,
         )
         self.scheduler.add_job(
-            self._job_daily_us_macro_brief_sync,
-            CronTrigger(day_of_week="mon-fri", hour=10, minute=0, timezone=ZoneInfo("America/New_York")),
-            id="daily_us_macro_brief_sync",
+            self._job_premarket_data_sync,
+            CronTrigger(day_of_week="mon-fri", hour=8, minute=15, timezone=ZoneInfo("America/New_York")),
+            id="premarket_data_sync",
             replace_existing=True,
         )
         self.scheduler.add_job(
-            self._job_daily_us_premarket_news_sync,
-            CronTrigger(hour=8, minute=0, timezone=ZoneInfo("America/New_York")),
-            id="daily_us_premarket_news_sync",
+            self._job_secretary_premarket_delivery,
+            CronTrigger(day_of_week="mon-fri", hour=8, minute=45, timezone=ZoneInfo("America/New_York")),
+            id="secretary_premarket_delivery",
             replace_existing=True,
         )
+        # === Post-Close Chain (17:00 NQ 0DTE -> 17:15 CBOE+FRED+PM -> 18:00 Radar -> 18:15 Secretary Post-Close Delivery) ===
         self.scheduler.add_job(
             self._job_daily_nq_gamma_brief_sync,
             CronTrigger(day_of_week="mon-fri", hour=17, minute=0, timezone=ZoneInfo("America/New_York")),
             id="daily_nq_gamma_brief_sync",
+            replace_existing=True,
+        )
+        self.scheduler.add_job(
+            self._job_postclose_market_and_pm_sync,
+            CronTrigger(day_of_week="mon-fri", hour=17, minute=15, timezone=ZoneInfo("America/New_York")),
+            id="postclose_market_and_pm_sync",
+            replace_existing=True,
+        )
+        self.scheduler.add_job(
+            self._job_secretary_postclose_delivery,
+            CronTrigger(day_of_week="mon-fri", hour=18, minute=15, timezone=ZoneInfo("America/New_York")),
+            id="secretary_postclose_delivery",
             replace_existing=True,
         )
         self.scheduler.start()
